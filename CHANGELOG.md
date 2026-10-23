@@ -6,6 +6,30 @@
 
 - CEP-8 capability pricing and payments (in progress; foundational pieces, not yet a
   usable payment flow):
+  - NIP-47 (Nostr Wallet Connect) client infrastructure, letting a server issue and a
+    client pay Lightning BOLT11 invoices through a Nostr Wallet Connect wallet, behind
+    the off-by-default `nwc` feature. Enabling it pulls in NIP-04 and so adds `aes`,
+    `cbc` and `cipher` to the dependency tree. `parse_nwc_uri` reads a
+    connection string in either shape wallets emit, including the
+    `nostr+walletconnect:<pubkey>?...` pathname form that
+    `NostrWalletConnectURI::parse` rejects and the ts-sdk accepts. `NwcClient` speaks
+    request/response and notifications, building its own relay pool from the connection's
+    relays (`NwcClient::connect`) so its permanent subscription does not land on a pool
+    shared with the transport; `with_pool` injects one for tests. Because
+    `RelayPoolTrait` has no unsubscribe, it holds one subscription and one reader task and
+    correlates responses in process by request event id, rather than the ts-sdk
+    subscription-per-request shape that would leak one live REQ per payment. Wallet
+    responses are parsed permissively field for field, so an optional field that is
+    missing, unknown, or present with the wrong JSON type cannot turn a paid invoice into
+    a failed verification, and events are decrypted by ciphertext shape rather than by
+    kind, so a NIP-04 payload on kind 23197 still decodes and a wallet publishing both
+    notification kinds is not mis-handled. Failures are a typed `NwcError` whose messages
+    carry no wallet payload, and whose `Timeout` and `Closed` variants report a `Delivery`
+    of `NotSent`, `Unknown` or `Sent` whose `may_have_reached_wallet()` tells a caller
+    whether retrying a non-idempotent `pay_invoice` is safe. A
+    `MockWallet` behind `test-utils` scripts answers, errors, silence, delays and malformed
+    replies over a linked `MockRelayPool`, and can publish a `payment_received`
+    notification to drive settlement.
   - Server-side payment-interaction negotiation and advertisement: the server transport
     now parses client `pmi` and `payment_interaction` tags, negotiates the effective
     session mode (`transparent` by default, `explicit_gating` when the server policy
