@@ -2,10 +2,13 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
 ### Added
 
-- CEP-8 capability pricing and payments (in progress; foundational pieces, not yet a
-  usable payment flow):
+- CEP-8 capability pricing and payments, Phase A: the full payment flow on both sides of
+  the wire, with payment rails plugged in through the `PaymentProcessor` /
+  `PaymentHandler` traits. Lightning rails (NWC, zaps) follow in a later release.
   - Server-side payment-interaction negotiation and advertisement: the server transport
     now parses client `pmi` and `payment_interaction` tags, negotiates the effective
     session mode (`transparent` by default, `explicit_gating` when the server policy
