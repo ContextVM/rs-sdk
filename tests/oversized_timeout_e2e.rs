@@ -27,7 +27,7 @@ use contextvm_sdk::{
 use nostr_sdk::prelude::*;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, Content, ErrorData, Implementation, RawContent,
+    CallToolRequestParams, CallToolResult, ContentBlock, ErrorData, Implementation,
     ServerCapabilities,
 };
 use rmcp::service::ServiceError;
@@ -300,7 +300,7 @@ impl BigServer {
         &self,
         Parameters(BigParams { len }): Parameters<BigParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(CallToolResult::success(vec![Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             "B".repeat(len),
         )]))
     }
@@ -308,8 +308,8 @@ impl BigServer {
 
 #[tool_handler]
 impl ServerHandler for BigServer {
-    fn get_info(&self) -> rmcp::model::ServerInfo {
-        rmcp::model::ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("oversized-e2e-server", "0.1.0"))
     }
 }
@@ -322,10 +322,7 @@ fn first_text(result: &CallToolResult) -> String {
     result
         .content
         .iter()
-        .find_map(|c| match &c.raw {
-            RawContent::Text(t) => Some(t.text.clone()),
-            _ => None,
-        })
+        .find_map(|c| c.as_text().map(|t| t.text.clone()))
         .unwrap_or_default()
 }
 

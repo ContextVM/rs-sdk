@@ -66,7 +66,7 @@ impl DemoServer {
         &self,
         Parameters(EchoParams { message }): Parameters<EchoParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Echo: {message}"
         ))]))
     }
@@ -74,8 +74,8 @@ impl DemoServer {
 
 #[tool_handler]
 impl ServerHandler for DemoServer {
-    fn get_info(&self) -> rmcp::model::ServerInfo {
-        rmcp::model::ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(
                 Implementation::new("contextvm-native-echo", "0.1.0")
                     .with_title("ContextVM Native Echo Server")
@@ -175,7 +175,7 @@ reads it from `ctx.extensions`:
 ```rust
 use contextvm_sdk::transport::server::ClientPubkey;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, Content, ErrorData};
+use rmcp::model::{CallToolResult, ContentBlock, ErrorData};
 use rmcp::service::RequestContext;
 use rmcp::{tool, RoleServer};
 
@@ -185,7 +185,7 @@ async fn whoami(
     ctx: RequestContext<RoleServer>,
 ) -> Result<CallToolResult, ErrorData> {
     let pk = ctx.extensions.get::<ClientPubkey>().map(|c| c.0.clone());
-    Ok(CallToolResult::success(vec![Content::text(pk.unwrap_or_default())]))
+    Ok(CallToolResult::success(vec![ContentBlock::text(pk.unwrap_or_default())]))
 }
 ```
 
@@ -209,7 +209,7 @@ key), so it has to be threaded through from ingest.
 ```rust
 use contextvm_sdk::transport::server::InboundEvent;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, Content, ErrorData};
+use rmcp::model::{CallToolResult, ContentBlock, ErrorData};
 use rmcp::service::RequestContext;
 use rmcp::{tool, RoleServer};
 
@@ -219,7 +219,7 @@ async fn audit(
     ctx: RequestContext<RoleServer>,
 ) -> Result<CallToolResult, ErrorData> {
     match ctx.extensions.get::<InboundEvent>() {
-        Some(ev) => Ok(CallToolResult::success(vec![Content::text(format!(
+        Some(ev) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "id={} sig={}",
             ev.0.id.to_hex(),
             ev.0.sig // Display renders hex

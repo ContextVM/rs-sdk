@@ -77,7 +77,7 @@ async fn stream_demo(
         let _ = writer.write("third".to_string()).await;
         let _ = writer.close().await;
     }
-    Ok(CallToolResult::success(vec![Content::text("done")]))
+    Ok(CallToolResult::success(vec![ContentBlock::text("done")]))
 }
 ```
 

@@ -22,7 +22,7 @@ use futures::StreamExt;
 use nostr_sdk::prelude::*;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, Content, ErrorData, Implementation, RawContent,
+    CallToolRequestParams, CallToolResult, ContentBlock, ErrorData, Implementation,
     ServerCapabilities,
 };
 use rmcp::service::RequestContext;
@@ -84,7 +84,7 @@ impl StreamServer {
             let _ = writer.write("c".to_string()).await;
             let _ = writer.close().await;
         }
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "completed:{topic}"
         ))]))
     }
@@ -105,7 +105,7 @@ impl StreamServer {
             let _ = writer.write("c".to_string()).await;
             let _ = writer.close().await;
         }
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "len:{}",
             topic.len()
         ))]))
@@ -125,7 +125,7 @@ impl StreamServer {
             self.release.notified().await;
             let _ = writer.close().await;
         }
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "deferred:{topic}"
         ))]))
     }
@@ -138,7 +138,7 @@ impl StreamServer {
         Parameters(TopicParams { topic }): Parameters<TopicParams>,
         _ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "plain:{topic}"
         ))]))
     }
@@ -165,7 +165,7 @@ impl StreamServer {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "client-aborted:{topic}"
         ))]))
     }
@@ -184,7 +184,7 @@ impl StreamServer {
             let _ = writer.write(format!("{topic}:2")).await;
             let _ = writer.close().await;
         }
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "completed:{topic}"
         ))]))
     }
@@ -204,7 +204,7 @@ impl StreamServer {
             let _ = writer.write(format!("second:{topic}")).await;
             let _ = writer.close().await;
         }
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "done:{topic}"
         ))]))
     }
@@ -217,7 +217,7 @@ impl StreamServer {
         Parameters(TopicParams { topic: _ }): Parameters<TopicParams>,
         _ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(CallToolResult::success(vec![Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             "X".repeat(BIG_RESPONSE_LEN),
         )]))
     }
@@ -225,8 +225,8 @@ impl StreamServer {
 
 #[tool_handler]
 impl ServerHandler for StreamServer {
-    fn get_info(&self) -> rmcp::model::ServerInfo {
-        rmcp::model::ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("open-stream-e2e-server", "0.1.0"))
     }
 }
@@ -239,10 +239,7 @@ fn first_text(result: &CallToolResult) -> String {
     result
         .content
         .iter()
-        .find_map(|c| match &c.raw {
-            RawContent::Text(t) => Some(t.text.clone()),
-            _ => None,
-        })
+        .find_map(|c| c.as_text().map(|t| t.text.clone()))
         .unwrap_or_default()
 }
 

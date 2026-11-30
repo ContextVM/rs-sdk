@@ -114,10 +114,30 @@ pub const NOTIFICATIONS_INITIALIZED_METHOD: &str = "notifications/initialized";
 
 /// Sentinel request ID for the announcement auto-publish flow.
 ///
-/// Synthetic initialize and capability-list requests use this ID so the
-/// worker routes responses to the announcement handler rather than the
-/// normal client response path.
+/// The synthetic initialize request uses this ID, and each capability-list
+/// request uses it as a prefix (`announcement:tools/list`, ...), so the
+/// worker routes their responses to the announcement handler rather than the
+/// normal client response path. It is also the synthetic caller "pubkey" of
+/// every announcement request.
 pub const ANNOUNCEMENT_REQUEST_ID: &str = "announcement";
+
+/// Request ID for one announcement capability-list request, e.g.
+/// `announcement:tools/list`.
+///
+/// The list requests are in flight together, and rmcp drops a response whose
+/// ID is no longer in flight, so they cannot share one ID: only the first
+/// list to answer would be published.
+pub(crate) fn announcement_request_id(method: &str) -> String {
+    format!("{ANNOUNCEMENT_REQUEST_ID}:{method}")
+}
+
+/// Whether a response ID belongs to the announcement auto-publish flow.
+///
+/// Real requests carry a hex Nostr event ID here, which can never match.
+pub(crate) fn is_announcement_request_id(id: &str) -> bool {
+    id.strip_prefix(ANNOUNCEMENT_REQUEST_ID)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+}
 
 /// Kinds that should never be encrypted (public announcements)
 pub const UNENCRYPTED_KINDS: &[u16] = &[
@@ -128,20 +148,27 @@ pub const UNENCRYPTED_KINDS: &[u16] = &[
     PROMPTS_LIST_KIND,
 ];
 
-/// Return the latest MCP protocol version string
-#[cfg(feature = "rmcp")]
-pub fn mcp_protocol_version() -> &'static str {
-    use std::sync::OnceLock;
-    static VERSION: OnceLock<String> = OnceLock::new();
-    VERSION
-        .get_or_init(|| rmcp::model::ProtocolVersion::LATEST.to_string())
-        .as_str()
-}
-
-/// Return the latest MCP protocol version string
-#[cfg(not(feature = "rmcp"))]
+/// The MCP protocol version ContextVM speaks: the newest revision that still
+/// has an `initialize` handshake.
+///
+/// ContextVM sessions (including CEP-35 stateless mode, which emulates
+/// `initialize`) are built on the handshake. MCP `2026-07-28` removed it in
+/// favour of per-request metadata, so this is deliberately not rmcp's
+/// `ProtocolVersion::LATEST`, and it is the same with or without the `rmcp`
+/// feature.
 pub const fn mcp_protocol_version() -> &'static str {
     "2025-11-25"
+}
+
+#[cfg(all(test, feature = "rmcp"))]
+mod protocol_version_tests {
+    #[test]
+    fn matches_rmcp_newest_initialize_version() {
+        assert_eq!(
+            super::mcp_protocol_version(),
+            rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE.as_str()
+        );
+    }
 }
 
 // Compile-time range checks (NIP-01 kind ranges).
@@ -243,6 +270,25 @@ mod tests {
         assert_eq!(ANNOUNCEMENT_REQUEST_ID, "announcement");
         // Must differ from the stateless synthetic sentinel used by the worker
         assert_ne!(ANNOUNCEMENT_REQUEST_ID, "contextvm-stateless-init");
+    }
+
+    #[test]
+    fn test_announcement_request_ids_are_distinct_and_recognised() {
+        let methods = [
+            "tools/list",
+            "resources/list",
+            "resources/templates/list",
+            "prompts/list",
+        ];
+        let ids: std::collections::HashSet<String> =
+            methods.iter().map(|m| announcement_request_id(m)).collect();
+        assert_eq!(ids.len(), methods.len());
+        assert!(ids.iter().all(|id| is_announcement_request_id(id)));
+        assert!(is_announcement_request_id(ANNOUNCEMENT_REQUEST_ID));
+
+        assert!(!is_announcement_request_id("announcements"));
+        assert!(!is_announcement_request_id("contextvm-stateless-init"));
+        assert!(!is_announcement_request_id(&"a".repeat(64)));
     }
 
     #[test]

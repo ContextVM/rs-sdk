@@ -110,6 +110,27 @@
 
 ### Fixed
 
+- Server memory grew with every reply for the life of the process. rmcp 1.8 spawned each
+  outgoing response into a task set that its serve loop only drained at shutdown, so every
+  reply left a finished task allocated (184 bytes per reply in an in-process measurement), and a
+  ContextVM server runs one serve loop for all of its clients, so any caller could drive the
+  growth. rmcp 3 reaps finished response tasks in the loop (modelcontextprotocol/rust-sdk#1026).
+  A regression test (`tests/rmcp_response_task_reaping.rs`) counts live heap bytes across 5,000
+  replies and fails on rmcp 1.8.
+- Announced servers now publish every capability list. The four list requests the announcement
+  flow sends shared one request ID while in flight together; rmcp 3 drops a response whose ID is
+  no longer in flight, so only the first list to answer was published. Each list request now has
+  its own ID (`announcement:tools/list`, ...).
+- One client could switch the protocol for every client of a server. rmcp's default `initialize`
+  handler stores the client's requested version as the session version, and the server worker
+  shares one rmcp service across all Nostr clients, so a client asking for `2026-07-28` moved the
+  shared service into that revision's request model: other clients' `ping` was refused as
+  method-not-found and results gained `resultType` and cache hints (on rmcp 1.8 it changed the
+  resource-not-found error code). The worker now rewrites an inbound `initialize` that asks for a
+  version without a handshake to ask for `2025-11-25` before rmcp sees it. The client worker
+  applies the same rule to its outbound `initialize`: rmcp 3's default client asks for
+  `2026-07-28`, and a server supporting that revision would echo it and move the client into a
+  request model ContextVM does not define, so the published request asks for `2025-11-25`.
 - Client transport: the response-correlation entry was consumed by the FIRST correlated
   inbound message of any kind, so a server that emitted a correlated notification before
   its response (a CEP-8 payment notification, or any custom correlated notification) cost
@@ -154,16 +175,31 @@
 
 ### Changed
 
-- rmcp server worker: every client now receives the handler's declared `protocolVersion` in its
-  `InitializeResult`. Because the worker satisfies the pre-service handshake itself, no client's
-  `initialize` runs rmcp's version negotiation any more, so the first client is answered with the
-  declared version rather than an echo of the version it requested. Clients after the first
-  already behaved this way, so the change makes all clients uniform, in the less conformant
-  direction: the multiplexed adapter no longer negotiates the protocol version per client. A
-  server announcement is unaffected for a handler that does not override the version, and
-  reflects the declared version for one that does. The per-client synthetic bootstrap that used
-  to inject an `initialize` ahead of a new client's first request is removed, since the handshake
-  is now satisfied before any client is served.
+- **Breaking:** rmcp upgraded from 1.8 to 3.12. rmcp types are part of this crate's public API
+  (`ServerHandler`, `ClientHandler`, `RunningService`, and the `serve_handler` /
+  `serve_client_handler` entry points), so handler code needs rmcp 3's model changes:
+  `Content` / `RawContent` are now the `ContentBlock` enum (`ContentBlock::text(..)`,
+  `block.as_text()`), `ServerInfo` / `ClientInfo` are deprecated in favour of `ServerConfig` /
+  `ClientConfig`, `read_resource` returns `ReadResourceResponse` (`ReadResourceResult::new(..)
+  .into()`), list results are built with `with_all_items(..)` (they gained `result_type`,
+  `ttl_ms` and `cache_scope`), `RawResource::new(..).no_annotation()` is `Resource::new(..)`,
+  and `peer_info().server_info` is an `Option<Implementation>`. rmcp's `ResourceContents::text`
+  now sets `mimeType` to `text/plain` (was `text`), and its client attaches a `progressToken` to
+  `ping`. Everything the server transport publishes is otherwise byte-identical to 0.2.2 for the
+  same handler (announcements, capability lists, results and errors, compared over a scripted
+  session).
+- rmcp server worker: every client's `initialize` is answered by the already-running service
+  (the worker satisfies rmcp's pre-service handshake itself at startup), and since rmcp 3 that
+  service negotiates per client again: a client requesting an older protocol version the server
+  supports gets that version back, as MCP requires, and any other client gets a handshake
+  revision. The per-client synthetic bootstrap that used to inject an `initialize` ahead of a new
+  client's first request is removed, since the handshake is now satisfied before any client is
+  served.
+- `core::constants::mcp_protocol_version()` is pinned to `2025-11-25`, the newest MCP revision
+  with an `initialize` handshake, and is now a `const fn` with or without the `rmcp` feature. It
+  used to track rmcp's `ProtocolVersion::LATEST`, which in rmcp 3 is `2026-07-28` (a revision
+  without the handshake ContextVM sessions use), so announcements and the stateless-mode
+  emulated `initialize` keep advertising `2025-11-25`.
 
 - The server transport's two response paths (the normal path and the CEP-41 deferred
   stream path) now compose their outbound tags through a single shared function

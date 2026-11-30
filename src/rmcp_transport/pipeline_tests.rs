@@ -18,7 +18,7 @@ mod tests {
 
     use rmcp::model::{
         CallToolRequestParams, CallToolResult, ClientJsonRpcMessage, ClientResult, ErrorData,
-        Implementation, RequestId, ServerCapabilities, ServerInfo, ServerJsonRpcMessage,
+        Implementation, RequestId, ServerCapabilities, ServerConfig, ServerJsonRpcMessage,
         ServerResult,
     };
     use rmcp::{
@@ -63,16 +63,16 @@ mod tests {
             &self,
             Parameters(EchoParams { message }): Parameters<EchoParams>,
         ) -> Result<CallToolResult, ErrorData> {
-            Ok(CallToolResult::success(vec![rmcp::model::Content::text(
-                format!("Echo: {message}"),
-            )]))
+            Ok(CallToolResult::success(vec![
+                rmcp::model::ContentBlock::text(format!("Echo: {message}")),
+            ]))
         }
     }
 
     #[tool_handler]
     impl ServerHandler for StatelessTestServer {
-        fn get_info(&self) -> ServerInfo {
-            ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
                 .with_server_info(
                     Implementation::new("stateless-test-server", "0.1.0")
                         .with_title("Stateless Test Server")
@@ -432,7 +432,10 @@ mod tests {
         let peer_info = client
             .peer_info()
             .expect("peer info from emulated initialize");
-        assert_eq!(peer_info.server_info.name, "Emulated-Stateless-Server");
+        assert_eq!(
+            peer_info.server_info.as_ref().map(|i| i.name.as_str()),
+            Some("Emulated-Stateless-Server")
+        );
 
         let tools = client
             .list_all_tools()
@@ -458,10 +461,7 @@ mod tests {
         let echoed = result
             .content
             .iter()
-            .find_map(|content| match &content.raw {
-                rmcp::model::RawContent::Text(text) => Some(text.text.clone()),
-                _ => None,
-            })
+            .find_map(|content| content.as_text().map(|text| text.text.clone()))
             .expect("echo response text");
         assert_eq!(echoed, "Echo: hello from stateless test");
 

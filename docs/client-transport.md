@@ -90,7 +90,7 @@ async fn main() -> anyhow::Result<()> {
     let peer_info = client
         .peer_info()
         .expect("server did not provide peer info after initialize");
-    println!("Connected to: {:?}", peer_info.server_info.name);
+    println!("Connected to: {:?}", peer_info.server_info.as_ref().map(|i| &i.name));
 
     let tools = client.list_all_tools().await?;
     println!("Discovered {} tool(s):", tools.len());
@@ -118,13 +118,7 @@ fn first_text(result: &CallToolResult) -> String {
     result
         .content
         .iter()
-        .find_map(|content| {
-            if let rmcp::model::RawContent::Text(text) = &content.raw {
-                Some(text.text.clone())
-            } else {
-                None
-            }
-        })
+        .find_map(|content| content.as_text().map(|text| text.text.clone()))
         .unwrap_or_default()
 }
 ```

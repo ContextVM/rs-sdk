@@ -34,7 +34,7 @@ impl EchoServer {
         &self,
         Parameters(EchoParams { message }): Parameters<EchoParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Echo: {message}"
         ))]))
     }
@@ -42,8 +42,8 @@ impl EchoServer {
 
 #[tool_handler]
 impl ServerHandler for EchoServer {
-    fn get_info(&self) -> rmcp::model::ServerInfo {
-        rmcp::model::ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(
                 Implementation::new("contextvm-native-echo", "0.1.0")
                     .with_title("ContextVM Native Echo Server")

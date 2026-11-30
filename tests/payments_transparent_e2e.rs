@@ -1017,15 +1017,15 @@ async fn a_missing_route_at_snapshot_time_warns() {
 mod worker_liveness {
     use super::*;
     use rmcp::model::{
-        Implementation, ProtocolVersion, ServerCapabilities, ServerInfo as RmcpServerInfo,
+        Implementation, ProtocolVersion, ServerCapabilities, ServerConfig as RmcpServerConfig,
     };
     use rmcp::{ServerHandler, ServiceExt};
 
     struct LivenessServer;
     impl ServerHandler for LivenessServer {
-        fn get_info(&self) -> RmcpServerInfo {
+        fn get_info(&self) -> RmcpServerConfig {
             let mut info =
-                RmcpServerInfo::new(ServerCapabilities::builder().enable_tools().build());
+                RmcpServerConfig::new(ServerCapabilities::builder().enable_tools().build());
             info.protocol_version = ProtocolVersion::LATEST;
             info.server_info = Implementation::new("payments-liveness-server", "0.1.0");
             info

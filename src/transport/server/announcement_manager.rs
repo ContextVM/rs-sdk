@@ -855,16 +855,19 @@ async fn publish_public_announcements(
         "resources/templates/list",
         "prompts/list",
     ] {
+        // Each list needs its own ID: rmcp drops a response whose ID is no
+        // longer in flight, so a shared ID publishes only the first to answer.
+        let request_id = announcement_request_id(method);
         let request = JsonRpcMessage::Request(JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
-            id: serde_json::json!(ANNOUNCEMENT_REQUEST_ID),
+            id: serde_json::json!(request_id),
             method: method.to_string(),
             params: None,
         });
         let _ = dispatch_fn.send(IncomingRequest {
             message: request,
             client_pubkey: ANNOUNCEMENT_REQUEST_ID.to_string(),
-            event_id: ANNOUNCEMENT_REQUEST_ID.to_string(),
+            event_id: request_id,
             is_encrypted: false,
             event: None,
         });
@@ -1340,6 +1343,13 @@ mod tests {
                 .expect("channel should not be closed");
             assert_eq!(msg.message.method(), Some(*expected_method));
             assert_eq!(msg.client_pubkey, ANNOUNCEMENT_REQUEST_ID);
+            // Each list request is in flight under its own ID.
+            let expected_id = announcement_request_id(expected_method);
+            assert_eq!(msg.event_id, expected_id);
+            match &msg.message {
+                JsonRpcMessage::Request(req) => assert_eq!(req.id, serde_json::json!(expected_id)),
+                other => panic!("expected request, got {other:?}"),
+            }
         }
 
         handle.await.unwrap();
