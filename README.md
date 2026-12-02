@@ -62,7 +62,7 @@ Or pin a published release from crates.io:
 
 ```toml
 [dependencies]
-contextvm-sdk = "0.2.2"
+contextvm-sdk = "0.3.0"
 ```
 
 ## Quick Start
