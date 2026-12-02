@@ -46,7 +46,7 @@ nostr-sdk = { version = "0.44", features = ["nip59"] }
 tracing = "0.1"
 
 # Optional MCP integration (Rust equivalent to TS @modelcontextprotocol/sdk)
-rmcp = { version = "1.8", features = ["server", "client", "macros", "transport-worker"], optional = true }
+rmcp = { version = "3.12", features = ["server", "client", "macros", "transport-worker"], optional = true }
 
 # LRU cache for gift-wrap (outer event id) deduplication
 lru = "0.12"
@@ -116,6 +116,10 @@ required-features = ["test-utils"]
 [[test]]
 name = "rmcp_handshake_survival"
 required-features = ["rmcp", "test-utils"]
+
+[[test]]
+name = "rmcp_response_task_reaping"
+required-features = ["rmcp"]
 
 [dev-dependencies]
 # `start_paused` deterministic-time tests (tokio's "full" does not include test-util).

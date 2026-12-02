@@ -3,7 +3,7 @@
 //! This file defines wrapper types that bind existing ContextVM Nostr
 //! transports to rmcp's worker abstraction.
 
-use crate::core::constants::ANNOUNCEMENT_REQUEST_ID;
+use crate::core::constants::{is_announcement_request_id, ANNOUNCEMENT_REQUEST_ID};
 use crate::core::error::Result;
 use crate::core::types::{JsonRpcMessage, JsonRpcNotification, JsonRpcRequest};
 use crate::transport::client::{NostrClientTransport, NostrClientTransportConfig};
@@ -35,6 +35,48 @@ fn synthetic_initialize_message() -> JsonRpcMessage {
             }
         })),
     })
+}
+
+/// Rewrite an `initialize` that asks for a protocol version without an
+/// `initialize` handshake (MCP `2026-07-28` and later) to ask for
+/// [`mcp_protocol_version`](crate::core::constants::mcp_protocol_version).
+///
+/// ContextVM sessions are built on the handshake, so both workers apply this:
+///
+/// - Server, inbound: every Nostr client shares the worker's single rmcp
+///   service, and rmcp's default `initialize` handler stores the client's
+///   *requested* version as the session's protocol version. A version past the
+///   handshake would switch the shared service into the 2026-07-28 request
+///   model for every client: `ping` refused as method-not-found, `resultType`
+///   and cache hints added to results, and changed error codes. The client
+///   still gets a version it can use, since rmcp would have fallen back to a
+///   handshake version in its reply anyway.
+/// - Client, outbound: rmcp's default client asks for its newest version. A
+///   server that supports `2026-07-28` would echo it, moving the client into a
+///   request model that ContextVM does not define. Clamping keeps the session
+///   on the handshake whichever server answers.
+fn clamp_initialize_protocol_version(req: &mut JsonRpcRequest) {
+    if req.method != "initialize" {
+        return;
+    }
+    let Some(requested) = req
+        .params
+        .as_mut()
+        .and_then(|params| params.get_mut("protocolVersion"))
+    else {
+        return;
+    };
+    let past_handshake = requested
+        .as_str()
+        .is_some_and(|v| v >= rmcp::model::ProtocolVersion::NO_INITIALIZE.as_str());
+    if past_handshake {
+        tracing::debug!(
+            target: LOG_TARGET,
+            requested = %requested,
+            "Clamping initialize protocolVersion to a handshake revision"
+        );
+        *requested = serde_json::json!(crate::core::constants::mcp_protocol_version());
+    }
 }
 
 fn synthetic_initialized_notification() -> JsonRpcMessage {
@@ -178,6 +220,7 @@ impl Worker for NostrServerWorker {
                     // startup and never traverses it.
                     if let JsonRpcMessage::Request(ref mut req) = message {
                         req.id = serde_json::json!(event_id);
+                        clamp_initialize_protocol_version(req);
                     }
 
                     if let Some(mut rmcp_msg) = internal_to_rmcp_server_rx(&message) {
@@ -342,7 +385,10 @@ impl Worker for NostrClientWorker {
                         Err(reason) => break reason,
                     };
 
-                    let result = if let Some(internal_msg) = rmcp_client_tx_to_internal(outbound.message) {
+                    let result = if let Some(mut internal_msg) = rmcp_client_tx_to_internal(outbound.message) {
+                        if let JsonRpcMessage::Request(ref mut req) = internal_msg {
+                            clamp_initialize_protocol_version(req);
+                        }
                         self.transport.send(&internal_msg).await
                     } else {
                         Err(Self::Error::Validation(
@@ -384,7 +430,7 @@ impl NostrServerWorker {
                     )
                 })?;
 
-                if event_id == ANNOUNCEMENT_REQUEST_ID {
+                if is_announcement_request_id(&event_id) {
                     tracing::debug!(
                         target: LOG_TARGET,
                         "Routing announcement response to handler"
@@ -415,7 +461,7 @@ impl NostrServerWorker {
                     )
                 })?;
 
-                if event_id == ANNOUNCEMENT_REQUEST_ID {
+                if is_announcement_request_id(&event_id) {
                     tracing::debug!(
                         target: LOG_TARGET,
                         "Routing announcement error to handler"
@@ -515,6 +561,56 @@ mod tests {
             }
             other => panic!("expected notification, got {other:?}"),
         }
+    }
+
+    fn initialize_request(protocol_version: serde_json::Value) -> JsonRpcRequest {
+        JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: serde_json::json!("e"),
+            method: "initialize".to_string(),
+            params: Some(serde_json::json!({
+                "protocolVersion": protocol_version,
+                "capabilities": {},
+                "clientInfo": { "name": "c", "version": "0" }
+            })),
+        }
+    }
+
+    fn requested_version(req: &JsonRpcRequest) -> serde_json::Value {
+        req.params.as_ref().unwrap()["protocolVersion"].clone()
+    }
+
+    #[test]
+    fn test_clamp_rewrites_versions_past_the_handshake() {
+        for version in ["2026-07-28", "2099-01-01", "latest"] {
+            let mut req = initialize_request(serde_json::json!(version));
+            clamp_initialize_protocol_version(&mut req);
+            assert_eq!(
+                requested_version(&req),
+                serde_json::json!(crate::core::constants::mcp_protocol_version()),
+                "{version} should be clamped"
+            );
+        }
+    }
+
+    #[test]
+    fn test_clamp_keeps_handshake_versions_and_other_requests() {
+        for version in ["2025-11-25", "2025-06-18", "2024-11-05"] {
+            let mut req = initialize_request(serde_json::json!(version));
+            clamp_initialize_protocol_version(&mut req);
+            assert_eq!(requested_version(&req), serde_json::json!(version));
+        }
+
+        // A non-string version is left for rmcp to reject.
+        let mut req = initialize_request(serde_json::json!(20260728));
+        clamp_initialize_protocol_version(&mut req);
+        assert_eq!(requested_version(&req), serde_json::json!(20260728));
+
+        // Only `initialize` is touched.
+        let mut req = initialize_request(serde_json::json!("2026-07-28"));
+        req.method = "tools/list".to_string();
+        clamp_initialize_protocol_version(&mut req);
+        assert_eq!(requested_version(&req), serde_json::json!("2026-07-28"));
     }
 
     #[test]

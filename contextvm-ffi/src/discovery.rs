@@ -124,9 +124,9 @@ pub(crate) fn pubkey_hex_to_npub(pubkey_hex: &str) -> contextvm_sdk::Result<Stri
 
     let pubkey = PublicKey::from_hex(pubkey_hex)
         .map_err(|e| contextvm_sdk::Error::Validation(format!("bad pubkey: {e}")))?;
-    pubkey
-        .to_bech32()
-        .map_err(|e| contextvm_sdk::Error::Other(e.to_string()))
+    // Encoding a public key cannot fail (its error type is `Infallible`).
+    let Ok(npub) = pubkey.to_bech32();
+    Ok(npub)
 }
 
 fn tool_record_from_value(

@@ -58,7 +58,7 @@ impl DemoServer {
     ) -> Result<CallToolResult, ErrorData> {
         let mut n = self.echo_count.lock().await;
         *n += 1;
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Echo #{n}: {message}"
         ))]))
     }
@@ -68,7 +68,7 @@ impl DemoServer {
         &self,
         Parameters(AddParams { a, b }): Parameters<AddParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "{a} + {b} = {}",
             a + b
         ))]))
@@ -77,7 +77,7 @@ impl DemoServer {
     #[tool(description = "Return total echo calls")]
     async fn get_echo_count(&self) -> Result<CallToolResult, ErrorData> {
         let n = self.echo_count.lock().await;
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Total echo calls: {n}"
         ))]))
     }
@@ -91,7 +91,7 @@ impl DemoServer {
             .get::<ClientPubkey>()
             .map(|c| c.0.clone())
             .unwrap_or_else(|| "none".to_string());
-        Ok(CallToolResult::success(vec![Content::text(pk)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(pk)]))
     }
 
     /// Self-check for inbound-event injection: returns `<id>|<sig>|<pubkey>`
@@ -106,14 +106,14 @@ impl DemoServer {
             Some(ev) => format!("{}|{}|{}", ev.0.id.to_hex(), ev.0.sig, ev.0.pubkey.to_hex()),
             None => "none".to_string(),
         };
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 }
 
 #[tool_handler]
 impl ServerHandler for DemoServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
@@ -127,25 +127,23 @@ impl ServerHandler for DemoServer {
         _req: Option<PaginatedRequestParams>,
         _ctx: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        Ok(ListResourcesResult {
-            resources: vec![
-                RawResource::new("demo://readme", "Demo README".to_string()).no_annotation()
-            ],
-            next_cursor: None,
-            meta: None,
-        })
+        Ok(ListResourcesResult::with_all_items(vec![Resource::new(
+            "demo://readme",
+            "Demo README",
+        )]))
     }
 
     async fn read_resource(
         &self,
         req: ReadResourceRequestParams,
         _ctx: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, ErrorData> {
+    ) -> Result<ReadResourceResponse, ErrorData> {
         match req.uri.as_str() {
             "demo://readme" => Ok(ReadResourceResult::new(vec![ResourceContents::text(
                 "Demo content.",
                 req.uri,
-            )])),
+            )])
+            .into()),
             other => Err(ErrorData::resource_not_found(
                 "not_found",
                 Some(serde_json::json!({ "uri": other })),
@@ -168,10 +166,7 @@ fn first_text(result: &CallToolResult) -> String {
     result
         .content
         .iter()
-        .find_map(|c| match &c.raw {
-            RawContent::Text(t) => Some(t.text.clone()),
-            _ => None,
-        })
+        .find_map(|c| c.as_text().map(|t| t.text.clone()))
         .unwrap_or_default()
 }
 
@@ -232,7 +227,8 @@ async fn run_e2e_scenario(mode: EncryptionMode) {
         .peer_info()
         .expect("peer_info should be available after serve()");
     assert_eq!(
-        peer.server_info.name, "e2e-test-server",
+        peer.server_info.as_ref().map(|i| i.name.as_str()),
+        Some("e2e-test-server"),
         "server name mismatch"
     );
 

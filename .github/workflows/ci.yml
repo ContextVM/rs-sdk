@@ -53,6 +53,11 @@ jobs:
   msrv:
     name: MSRV 1.88
     runs-on: ubuntu-latest
+    # MSRV-aware resolution: when a dependency's newest release needs a newer
+    # rustc, fall back to the newest one that supports ours (e.g. rmcp 3's
+    # `server` feature pulls in `uuid`, whose 1.27+ releases need 1.89).
+    env:
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88

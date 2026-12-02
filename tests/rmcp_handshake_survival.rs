@@ -20,7 +20,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use contextvm_sdk::core::constants::{
-    mcp_protocol_version, CTXVM_MESSAGES_KIND, SERVER_ANNOUNCEMENT_KIND, TOOLS_LIST_KIND,
+    mcp_protocol_version, CTXVM_MESSAGES_KIND, PROMPTS_LIST_KIND, RESOURCES_LIST_KIND,
+    RESOURCETEMPLATES_LIST_KIND, SERVER_ANNOUNCEMENT_KIND, TOOLS_LIST_KIND,
 };
 use contextvm_sdk::core::types::EncryptionMode;
 use contextvm_sdk::relay::mock::MockRelayPool;
@@ -35,7 +36,8 @@ use contextvm_sdk::{
 };
 use nostr_sdk::prelude::*;
 use rmcp::model::{
-    ClientCapabilities, ClientInfo, Implementation, ProtocolVersion, ServerCapabilities, ServerInfo,
+    ClientCapabilities, ClientConfig, ClientRequest, Implementation, PingRequest, ProtocolVersion,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::{ClientHandler, ServerHandler, ServiceExt};
 
@@ -45,14 +47,14 @@ const STATELESS_SENTINEL: &str = "contextvm-stateless-init";
 
 // ── Handlers ──────────────────────────────────────────────────────────────
 
-/// Minimal MCP server, declaring rmcp's latest protocol version. `list_tools` is rmcp's default
+/// Minimal MCP server, declaring the newest protocol version that has an `initialize` handshake. `list_tools` is rmcp's default
 /// (an empty list): these tests assert that a request is answered, not what it answers with.
 struct SurvivalServer;
 
 impl ServerHandler for SurvivalServer {
-    fn get_info(&self) -> ServerInfo {
-        let mut info = ServerInfo::new(ServerCapabilities::builder().enable_tools().build());
-        info.protocol_version = ProtocolVersion::LATEST;
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        info.protocol_version = ProtocolVersion::LATEST_WITH_INITIALIZE;
         info.server_info = Implementation::new("handshake-survival-server", "0.1.0");
         info
     }
@@ -65,7 +67,7 @@ struct SurvivalClient {
 
 impl SurvivalClient {
     fn latest() -> Self {
-        Self::requesting(ProtocolVersion::LATEST)
+        Self::requesting(ProtocolVersion::LATEST_WITH_INITIALIZE)
     }
 
     fn requesting(protocol_version: ProtocolVersion) -> Self {
@@ -74,8 +76,8 @@ impl SurvivalClient {
 }
 
 impl ClientHandler for SurvivalClient {
-    fn get_info(&self) -> ClientInfo {
-        ClientInfo::new(
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("handshake-survival-client", "0.1.0"),
         )
@@ -167,8 +169,8 @@ async fn server_transport(pool: &Arc<MockRelayPool>) -> NostrServerTransport {
 
 /// Serve `handler` over `transport` on a spawned task. The returned receiver fires once `serve()`
 /// has resolved `Ok`, i.e. the rmcp handshake completed and the service is running.
-fn spawn_server(
-    handler: SurvivalServer,
+fn spawn_server<H: ServerHandler>(
+    handler: H,
     transport: NostrServerTransport,
 ) -> (
     tokio::task::JoinHandle<()>,
@@ -436,13 +438,12 @@ async fn stranger_notification_with_middleware_survives() {
     handle.abort();
 }
 
-/// The first client's `initialize` no longer runs rmcp's pre-service handshake, so it is answered
-/// with the handler's declared protocol version rather than an echo of the version it requested.
-/// Assert on the FIRST client. Every later client is answered by the already-running service,
-/// which never negotiates, so a later client reads the declared version no matter what the
-/// handshake does and would pin nothing.
+/// The first client's `initialize` is answered by the already-running service (the worker drove
+/// rmcp's pre-service handshake at startup), and since rmcp 3 that service negotiates: a client
+/// requesting an older version the server supports gets that version back, as MCP requires.
+/// Assert on the FIRST client, the one the startup handshake would otherwise have consumed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn first_client_older_protocol_version_not_negotiated() {
+async fn first_client_older_protocol_version_is_echoed() {
     let mut pools = MockRelayPool::create_linked_group(2);
     let server_pool = Arc::new(pools.remove(0));
     let client_pool = Arc::new(pools.remove(0));
@@ -464,9 +465,109 @@ async fn first_client_older_protocol_version_not_negotiated() {
     let peer = client.peer_info().expect("peer info after serve()");
     assert_eq!(
         peer.protocol_version,
-        ProtocolVersion::V_2025_11_25,
-        "the first client must receive the handler's declared protocol version, not an echo of \
-         the version it requested"
+        ProtocolVersion::V_2024_11_05,
+        "a client requesting a supported older protocol version must get that version back"
+    );
+
+    client.cancel().await.expect("client cancel");
+    handle.abort();
+}
+
+/// One client asking for a protocol version without an `initialize` handshake must not switch the
+/// shared service's protocol for everyone else. rmcp stores the requested version as the session
+/// version, and every Nostr client shares one rmcp service, so without the worker's clamp a
+/// `2026-07-28` initialize would make the server refuse a different client's `ping` as
+/// method-not-found. The asking client itself is answered with a handshake revision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn post_handshake_protocol_request_does_not_switch_other_clients() {
+    let mut pools = MockRelayPool::create_linked_group(3);
+    let server_pool = Arc::new(pools.remove(0));
+    let first_pool = Arc::new(pools.remove(0));
+    let second_pool = Arc::new(pools.remove(0));
+    let server_pubkey = server_pool.mock_public_key();
+
+    let transport = server_transport(&server_pool).await;
+    let (handle, _ready) = spawn_server(SurvivalServer, transport);
+    let_subscriptions_settle().await;
+
+    let first = tokio::time::timeout(
+        Duration::from_secs(5),
+        SurvivalClient::latest().serve(client_transport(&first_pool, server_pubkey).await),
+    )
+    .await
+    .expect("first client serve() timed out")
+    .expect("first client serve() failed");
+
+    let second = tokio::time::timeout(
+        Duration::from_secs(5),
+        SurvivalClient::requesting(ProtocolVersion::V_2026_07_28)
+            .serve(client_transport(&second_pool, server_pubkey).await),
+    )
+    .await
+    .expect("second client serve() timed out")
+    .expect("second client serve() failed");
+    assert_eq!(
+        second.peer_info().expect("peer info").protocol_version,
+        ProtocolVersion::LATEST_WITH_INITIALIZE,
+        "a client asking for a version past the handshake is answered with a handshake revision"
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        first.send_request(ClientRequest::PingRequest(PingRequest::default())),
+    )
+    .await
+    .expect("ping timed out")
+    .expect("the first client's ping must still be answered after another client's initialize");
+
+    first.cancel().await.expect("first client cancel");
+    second.cancel().await.expect("second client cancel");
+    handle.abort();
+}
+
+/// The client side of the same rule: a client handler asking for a version past the handshake has
+/// its `initialize` rewritten before it is published, so whatever server answers keeps the
+/// session on a handshake revision. Asserted on the published event itself, since the server's
+/// own clamp would make the negotiated result look the same either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_initialize_past_handshake_is_published_as_handshake_revision() {
+    let mut pools = MockRelayPool::create_linked_group(2);
+    let server_pool = Arc::new(pools.remove(0));
+    let client_pool = Arc::new(pools.remove(0));
+    let server_pubkey = server_pool.mock_public_key();
+    let client_pubkey = client_pool.mock_public_key();
+
+    let transport = server_transport(&server_pool).await;
+    let (handle, _ready) = spawn_server(SurvivalServer, transport);
+    let_subscriptions_settle().await;
+
+    let client = tokio::time::timeout(
+        Duration::from_secs(5),
+        SurvivalClient::requesting(ProtocolVersion::V_2026_07_28)
+            .serve(client_transport(&client_pool, server_pubkey).await),
+    )
+    .await
+    .expect("client serve() timed out")
+    .expect("client serve() failed");
+
+    let initialize = wait_for_event_containing(
+        &server_pool,
+        client_pubkey,
+        "\"method\":\"initialize\"",
+        Duration::from_secs(5),
+    )
+    .await;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&initialize.content).expect("initialize content is JSON");
+    assert_eq!(
+        parsed["params"]["protocolVersion"].as_str(),
+        Some(mcp_protocol_version()),
+        "the published initialize must ask for a handshake revision: {}",
+        initialize.content
+    );
+    assert_eq!(
+        client.peer_info().expect("peer info").protocol_version,
+        ProtocolVersion::LATEST_WITH_INITIALIZE
     );
 
     client.cancel().await.expect("client cancel");
@@ -504,6 +605,59 @@ async fn announced_server_publishes_capabilities() {
 
     // The capability lists still follow the announcement.
     wait_for_kind(&server_pool, TOOLS_LIST_KIND, Duration::from_secs(5)).await;
+
+    assert_sentinel_never_hit_the_wire(&server_pool).await;
+
+    handle.abort();
+}
+
+/// A server declaring tools, resources and prompts, answered by rmcp's default (empty) lists.
+struct AllListsServer;
+
+impl ServerHandler for AllListsServer {
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_prompts()
+                .build(),
+        );
+        info.protocol_version = ProtocolVersion::LATEST_WITH_INITIALIZE;
+        info.server_info = Implementation::new("all-lists-server", "0.1.0");
+        info
+    }
+}
+
+/// Every capability list the server offers is published, not only the first to answer. The four
+/// list requests are in flight at once, and rmcp drops a response whose request ID is no longer
+/// in flight, so sharing one ID between them would publish exactly one list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn announced_server_publishes_every_capability_list() {
+    let server_pool = Arc::new(MockRelayPool::new());
+    let transport = NostrServerTransport::with_relay_pool(
+        NostrServerTransportConfig::default().with_announced_server(true),
+        as_pool(&server_pool),
+    )
+    .await
+    .expect("create announced server transport");
+
+    let (handle, _ready) = spawn_server(AllListsServer, transport);
+
+    wait_for_kind(
+        &server_pool,
+        SERVER_ANNOUNCEMENT_KIND,
+        Duration::from_secs(5),
+    )
+    .await;
+    for kind in [
+        TOOLS_LIST_KIND,
+        RESOURCES_LIST_KIND,
+        RESOURCETEMPLATES_LIST_KIND,
+        PROMPTS_LIST_KIND,
+    ] {
+        wait_for_kind(&server_pool, kind, Duration::from_secs(5)).await;
+    }
 
     assert_sentinel_never_hit_the_wire(&server_pool).await;
 
