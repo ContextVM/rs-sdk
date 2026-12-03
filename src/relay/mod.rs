@@ -15,6 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Trait abstracting relay pool operations, enabling dependency injection and testing.
+// async-trait's generated `#[must_use]` future trips clippy::double_must_use on 1.99.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait RelayPoolTrait: Send + Sync {
     /// Connect to the given relay URLs.

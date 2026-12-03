@@ -15,6 +15,8 @@ use crate::payments::types::{
 };
 
 /// Server-side module that issues and verifies payments for one PMI.
+// async-trait's generated `#[must_use]` future trips clippy::double_must_use on 1.99.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait PaymentProcessor: Send + Sync {
     /// The PMI this processor issues/verifies.
@@ -34,6 +36,7 @@ pub trait PaymentProcessor: Send + Sync {
 }
 
 /// Client-side module that pays a single PMI in-band (wallet handler).
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait PaymentHandler: Send + Sync {
     /// The PMI this handler supports.
@@ -49,6 +52,7 @@ pub trait PaymentHandler: Send + Sync {
 }
 
 /// Server-side dynamic-pricing callback. `cap` tags are discovery; this decides the final quote.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait ResolvePrice: Send + Sync {
     /// Resolve the price (or reject/waive) for a priced invocation.

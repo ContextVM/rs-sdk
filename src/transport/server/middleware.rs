@@ -61,6 +61,8 @@ pub struct InboundContext {
 ///
 /// `Send + Sync` (and `'static` via `Arc<dyn InboundMiddleware>`) so the detached chain future is
 /// `Send`.
+// async-trait's generated `#[must_use]` future trips clippy::double_must_use on 1.99.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait InboundMiddleware: Send + Sync {
     /// Inspect, transform, or gate one inbound message.

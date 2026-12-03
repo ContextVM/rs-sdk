@@ -11,6 +11,9 @@ homepage = "https://contextvm.org"
 documentation = "https://docs.rs/contextvm-sdk"
 keywords = ["nostr", "mcp", "modelcontextprotocol", "decentralized", "ai"]
 categories = ["network-programming", "api-bindings", "asynchronous"]
+# Local-only trees (a TS SDK and the docs site) are tracked here but are not part
+# of this crate; without this the released tarball carries both.
+exclude = ["sdk", "contextvm-docs"]
 
 [dependencies]
 # Async runtime
