@@ -31,7 +31,10 @@ jobs:
             target: x86_64-unknown-linux-gnu
             libs: 'libcontextvm_ffi.so libcontextvm_ffi.a'
             archive: tar.gz
-          - os: macos-latest
+          # Intel runners are reliably obtainable; the macOS SDK is universal, so
+          # the arm64 slice is cross-compiled here instead of waiting on the
+          # capacity-constrained macOS arm64 fleet.
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             libs: 'libcontextvm_ffi.dylib libcontextvm_ffi.a'
             archive: tar.gz
@@ -79,7 +82,9 @@ jobs:
 
   build-macos-universal:
     name: build macOS universal
-    runs-on: macos-latest
+    # Same reason as the arm64 matrix entry: build both slices on Intel and lipo
+    # them, rather than depending on macOS arm64 runner capacity.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
