@@ -177,6 +177,10 @@ fn default_is_decline(error: &SignerError) -> bool {
     .any(|word| message.contains(word))
 }
 
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 fn default_description(context: &AuthorizationDescriptionContext<'_>) -> String {
     // The name comes from the server, so always show the key it is bound to.
     let npub = context
@@ -188,7 +192,8 @@ fn default_description(context: &AuthorizationDescriptionContext<'_>) -> String 
         Some(name) => {
             let name: String = name
                 .chars()
-                .filter(|c| !c.is_control() && *c != '"')
+                // Bidi controls could visually reorder the key that follows.
+                .filter(|c| !c.is_control() && !is_bidi_control(*c) && *c != '"')
                 .take(64)
                 .collect();
             format!("\"{name}\" ({key})")
@@ -991,7 +996,7 @@ mod tests {
         let server_pubkey = Keys::generate().public_key();
         let text = default_description(&AuthorizationDescriptionContext {
             server_pubkey,
-            server_name: Some("Weather\"\n(npub1fake)"),
+            server_name: Some("Weather\"\n\u{202e}(npub1fake)"),
             expires_at: Timestamp::from(1_765_386_400),
         });
         assert!(text.contains("\"Weather(npub1fake)\" (npub1"), "{text}");

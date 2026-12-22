@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use futures::future::{BoxFuture, FutureExt};
 use lru::LruCache;
 use nostr_sdk::prelude::*;
+use sha2::{Digest, Sha256};
 
 use super::LOG_TARGET;
 use crate::core::authorization::{
@@ -24,7 +25,7 @@ use crate::core::authorization::{
     DEFAULT_AUTHORIZATION_MAX_LIFETIME_SECS,
 };
 use crate::core::constants::DEFAULT_LRU_SIZE;
-use crate::core::types::JsonRpcMessage;
+use crate::core::types::{JsonRpcMessage, JsonRpcNotification};
 
 /// Default cap on transport key bindings kept in memory.
 pub const DEFAULT_MAX_AUTHORIZATION_BINDINGS: usize = 10_000;
@@ -161,12 +162,33 @@ struct Binding {
 }
 
 /// What a notification can refer back to in an operation accepted earlier.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// Holds a digest: tokens and ids are client-chosen and of any size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum OperationRef {
     /// A progress token.
-    Token(String),
-    /// A JSON-RPC request id, serialized.
-    Request(String),
+    Token([u8; 32]),
+    /// A JSON-RPC request id.
+    Request([u8; 32]),
+}
+
+impl OperationRef {
+    pub(crate) fn token(token: &str) -> Self {
+        Self::Token(Sha256::digest(token).into())
+    }
+
+    pub(crate) fn request(id: &serde_json::Value) -> Self {
+        Self::Request(Sha256::digest(id.to_string()).into())
+    }
+}
+
+/// Whether a notification carries a transfer or stream frame. Those are routed
+/// by `params.cvm` whatever the method says.
+pub(crate) fn carries_frame(notification: &JsonRpcNotification) -> bool {
+    notification
+        .params
+        .as_ref()
+        .is_some_and(|params| params.get("cvm").is_some())
 }
 
 struct ReplyWindow {
@@ -368,8 +390,10 @@ impl TransportAuthorization {
             JsonRpcMessage::Request(_) if self.requires_authorization(message) => {
                 Decision::Reject(AuthorizationRejectionReason::Missing)
             }
-            // Acts for no user.
-            JsonRpcMessage::Notification(n) if n.method != "notifications/initialized" => {
+            // Only `initialized` acts for no user, unless it is a frame in disguise.
+            JsonRpcMessage::Notification(n)
+                if n.method != "notifications/initialized" || carries_frame(n) =>
+            {
                 Decision::Drop
             }
             _ => Decision::Accept(None),
@@ -430,6 +454,19 @@ impl TransportAuthorization {
                     true
                 }),
         }
+    }
+
+    /// Whether a reassembled request needs an identity it does not have. It
+    /// never went through [`Self::evaluate`] as a request.
+    pub(crate) fn lacks_identity(
+        &self,
+        message: &JsonRpcMessage,
+        identity: Option<PublicKey>,
+    ) -> bool {
+        identity.is_none()
+            && self.config.mode == AuthorizationMode::Required
+            && matches!(message, JsonRpcMessage::Request(_))
+            && self.requires_authorization(message)
     }
 
     /// Records the identity an operation was accepted under.

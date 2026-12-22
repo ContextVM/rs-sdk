@@ -15,7 +15,7 @@ pub use middleware::{InboundContext, InboundMiddleware, Next};
 pub use session_store::{SessionSnapshot, SessionStore};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::RwLock;
-use transport_authorization::{Decision, OperationRef, TransportAuthorization};
+use transport_authorization::{carries_frame, Decision, OperationRef, TransportAuthorization};
 pub use transport_authorization::{
     TransportAuthorizationConfig, TransportAuthorizationHandle, DEFAULT_MAX_AUTHORIZATION_BINDINGS,
     DEFAULT_REJECTION_REPLIES_PER_KEY_PER_MINUTE, DEFAULT_REJECTION_REPLIES_PER_MINUTE,
@@ -3544,7 +3544,7 @@ impl NostrServerTransport {
         let params = n.params.as_ref()?;
         let client = sender.to_hex();
         let operation = match n.method.as_str() {
-            "notifications/cancelled" => {
+            "notifications/cancelled" if !carries_frame(n) => {
                 let id = params.get("requestId")?;
                 if !event_routes
                     .any_route_for_client(&client, |r| r.original_request_id == *id)
@@ -3552,7 +3552,7 @@ impl NostrServerTransport {
                 {
                     return None;
                 }
-                OperationRef::Request(id.to_string())
+                OperationRef::request(id)
             }
             "notifications/progress" => {
                 // A new fragmented request needs authorization of its own.
@@ -3586,7 +3586,7 @@ impl NostrServerTransport {
                 if !running {
                     return None;
                 }
-                OperationRef::Token(token)
+                OperationRef::token(&token)
             }
             _ => return None,
         };
@@ -3603,11 +3603,7 @@ impl NostrServerTransport {
     ) {
         let token = match message {
             JsonRpcMessage::Request(request) => {
-                gate.record_operation(
-                    sender,
-                    OperationRef::Request(request.id.to_string()),
-                    identity,
-                );
+                gate.record_operation(sender, OperationRef::request(&request.id), identity);
                 request
                     .params
                     .as_ref()
@@ -3626,7 +3622,7 @@ impl NostrServerTransport {
             _ => None,
         };
         if let Some(token) = token.and_then(progress_token_string) {
-            gate.record_operation(sender, OperationRef::Token(token), identity);
+            gate.record_operation(sender, OperationRef::token(&token), identity);
         }
     }
 
@@ -3809,6 +3805,14 @@ impl NostrServerTransport {
             Ok(Some(mut message)) => {
                 // CEP-75: the payload is client-controlled like any message.
                 strip_auth_pubkey(&mut message);
+                if authorization.is_some_and(|g| g.lacks_identity(&message, auth_pubkey)) {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        sender_pubkey = %sender_pubkey,
+                        "Dropped reassembled request from unauthorized transport key"
+                    );
+                    return;
+                }
                 if let (Some(gate), Ok(sender)) =
                     (authorization, PublicKey::from_hex(sender_pubkey))
                 {

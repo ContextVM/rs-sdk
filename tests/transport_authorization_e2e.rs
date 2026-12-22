@@ -681,3 +681,104 @@ async fn oversized_transfers_need_a_binding_at_the_start() {
     assert_eq!(auth_of(&incoming), hex(&identity));
     fx.server.close().await.unwrap();
 }
+
+/// Fragments of a `tools/call`, each re-labelled with `method`.
+fn frames_as(method: &str, token: &str, extra: Value) -> Vec<Value> {
+    let payload = json!({
+        "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+        "params": { "name": "big", "_meta": { "progressToken": token } }
+    })
+    .to_string();
+    let mut options = OversizedSenderOptions::new(token).with_chunk_size(32);
+    options.needs_accept_handshake = true;
+    build_oversized_frames(&payload, &options)
+        .unwrap()
+        .into_ordered()
+        .into_iter()
+        .map(|frame| {
+            let mut wire = serde_json::to_value(JsonRpcMessage::Notification(frame)).unwrap();
+            wire["method"] = json!(method);
+            for (key, value) in extra.as_object().expect("object") {
+                wire["params"][key] = value.clone();
+            }
+            wire
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn relabelled_fragments_do_not_bypass_authorization() {
+    let mut fx = start(config(AuthorizationMode::Required)).await;
+    let transport = Keys::generate();
+    for frame in frames_as("notifications/initialized", "big-1", json!({})) {
+        fx.send(&transport, frame, vec![]).await;
+    }
+    fx.assert_no_delivery().await;
+    fx.server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn fragments_cannot_ride_an_exempt_request() {
+    let mut fx = start(
+        plain_config().with_authorization(
+            TransportAuthorizationConfig::new(AuthorizationMode::Required)
+                .with_requires_authorization(|m| m.method() == Some("tools/call")),
+        ),
+    )
+    .await;
+    let transport = Keys::generate();
+    fx.send(&transport, request(5), vec![]).await;
+    fx.deliver().await;
+    for frame in frames_as(
+        "notifications/cancelled",
+        "big-1",
+        json!({ "requestId": 5 }),
+    ) {
+        fx.send(&transport, frame, vec![]).await;
+    }
+    fx.assert_no_delivery().await;
+    fx.server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reassembled_request_never_loses_the_identity_it_needs() {
+    let mut fx = start(
+        plain_config().with_authorization(
+            TransportAuthorizationConfig::new(AuthorizationMode::Required)
+                .with_requires_authorization(|m| m.method() == Some("tools/call")),
+        ),
+    )
+    .await;
+    let (identity, transport) = (Keys::generate(), Keys::generate());
+    let grant = fx.grant(&identity, &transport, 2);
+    fx.send(&transport, request(1), vec![grant]).await;
+    fx.deliver().await;
+
+    let mut frames = frames_as("notifications/progress", "big-1", json!({})).into_iter();
+    fx.send(&transport, frames.next().unwrap(), vec![]).await;
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    // An exempt request reusing the token overwrites what was recorded for it.
+    let ping = json!({ "jsonrpc": "2.0", "id": 2, "method": "ping",
+                       "params": { "_meta": { "progressToken": "big-1" } } });
+    fx.send(&transport, ping, vec![]).await;
+    fx.deliver().await;
+    for frame in frames {
+        fx.send(&transport, frame, vec![]).await;
+    }
+    fx.assert_no_delivery().await;
+    fx.server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn relabelled_fragments_do_not_bypass_an_allowlist() {
+    let allowed = vec![Keys::generate().public_key().to_hex()];
+    for base in [plain_config(), config(AuthorizationMode::Optional)] {
+        let mut fx = start(base.with_allowed_public_keys(allowed.clone())).await;
+        let stranger = Keys::generate();
+        for frame in frames_as("notifications/initialized", "big-1", json!({})) {
+            fx.send(&stranger, frame, vec![]).await;
+        }
+        fx.assert_no_delivery().await;
+        fx.server.close().await.unwrap();
+    }
+}
