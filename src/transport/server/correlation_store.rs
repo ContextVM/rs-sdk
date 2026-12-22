@@ -188,6 +188,22 @@ impl ServerEventRouteStore {
         self.inner.read().await.routes.contains(event_id)
     }
 
+    /// Whether any in-flight request of this client matches `matches`.
+    pub(crate) async fn any_route_for_client(
+        &self,
+        client_pubkey: &str,
+        matches: impl Fn(&RouteEntry) -> bool,
+    ) -> bool {
+        let inner = self.inner.read().await;
+        inner
+            .client_event_ids
+            .get(client_pubkey)
+            .is_some_and(|ids| {
+                ids.iter()
+                    .any(|id| inner.routes.peek(id).is_some_and(&matches))
+            })
+    }
+
     /// Check whether the given client has any active routes.
     pub async fn has_active_routes_for_client(&self, client_pubkey: &str) -> bool {
         self.inner

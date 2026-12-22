@@ -1085,6 +1085,7 @@ mod lifecycle_tests {
             client_pubkey: "c".repeat(64),
             request_event_id: event_id.to_string(),
             is_encrypted: false,
+            auth_pubkey: None,
             mirrored_wrap_kind: None,
             client_pmis: None,
             payment_interaction: Some(PaymentInteractionMode::Transparent),

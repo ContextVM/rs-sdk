@@ -6,7 +6,22 @@
 
 - CEP-75 transport key authorization primitives in `core::authorization`: building and
   verifying kind `27519` authorization events, the `-32044 Authorization Required` error,
-  discovery tags, and `authPubkey` metadata helpers. The transports do not use them yet.
+  discovery tags, and `authPubkey` metadata helpers.
+- CEP-75 on the server transport, opt-in through
+  `NostrServerTransportConfig::with_authorization(TransportAuthorizationConfig::new(mode))`.
+  The server verifies `authorization` tags before any allowlist check (allowlists then
+  list user identities), binds transport keys to identities, answers `-32044` with a
+  rate limit, advertises `support_authorization` / `authorization_max_lifetime`, and
+  writes `params._meta.authPubkey`. The identity is also available as
+  `IncomingRequest::auth_pubkey`, `InboundContext::auth_pubkey` and the `AuthPubkey`
+  rmcp request extension. Bindings can be ended through `authorization_handle()` on the
+  server transport or gateway. The client transport does not present authorizations yet.
+
+### Changed
+
+- The server transport now strips a client-supplied `params._meta.authPubkey` from every
+  inbound request and notification, whether or not CEP-75 is configured.
+- `authorization` tags are no longer captured as peer discovery tags.
 
 ### Fixed
 

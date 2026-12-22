@@ -13,12 +13,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::future::FutureExt; // .catch_unwind()
-use nostr_sdk::prelude::Event;
+use nostr_sdk::prelude::{Event, PublicKey};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use super::{IncomingRequest, ServerEventRouteStore, ServerOpenStreamState, LOG_TARGET};
+use crate::core::authorization::inject_auth_pubkey;
 use crate::core::types::{JsonRpcMessage, PaymentInteractionMode};
 
 /// Per-event context handed to every inbound middleware.
@@ -36,6 +37,11 @@ pub struct InboundContext {
     pub request_event_id: String,
     /// Whether the inbound event was encrypted.
     pub is_encrypted: bool,
+    /// CEP-75: the user identity (hex) this message acts for, when the
+    /// transport key is authorized. The message passed along the chain does not
+    /// carry `authPubkey` yet: it is as the client sent it (minus any forged
+    /// value), and the field is written when it is delivered to the handler.
+    pub auth_pubkey: Option<String>,
     /// Inbound gift-wrap kind to mirror on the response (CEP-19); `None` for plaintext.
     pub mirrored_wrap_kind: Option<u16>,
     /// Payment method ids the client advertised **on this event** (CEP-8 `pmi` tags), in
@@ -99,6 +105,10 @@ impl Next {
     pub async fn run(self, message: JsonRpcMessage) -> bool {
         match self.chain.get(self.index) {
             None => {
+                // CEP-75: written last, so that middleware (CEP-8 invocation
+                // identity in particular) sees the request as sent.
+                let mut message = message;
+                inject_identity(&mut message, self.ctx.auth_pubkey.as_deref());
                 // Terminal: forward to the worker. `reached` is set ONLY here (the sole writer),
                 // so route cleanup is authoritative regardless of what any middleware returns.
                 // Record delivery only on a successful send: if the worker channel is closed
@@ -110,6 +120,7 @@ impl Next {
                         client_pubkey: self.ctx.client_pubkey.clone(),
                         event_id: self.ctx.request_event_id.clone(),
                         is_encrypted: self.ctx.is_encrypted,
+                        auth_pubkey: self.ctx.auth_pubkey.clone(),
                         event: self.event,
                     })
                     .is_ok();
@@ -138,6 +149,13 @@ impl Next {
     }
 }
 
+/// CEP-75: write `params._meta.authPubkey` when there is an identity.
+fn inject_identity(message: &mut JsonRpcMessage, auth_pubkey: Option<&str>) {
+    if let Some(identity) = auth_pubkey.and_then(|hex| PublicKey::from_hex(hex).ok()) {
+        inject_auth_pubkey(message, &identity);
+    }
+}
+
 /// Forward one inbound message through the middleware chain, or directly to the worker when the
 /// chain is empty. Called from both seam sites (primary delivery and CEP-22 oversized re-inject).
 #[allow(clippy::too_many_arguments)]
@@ -148,7 +166,7 @@ pub(crate) fn dispatch_inbound(
     open_stream: &ServerOpenStreamState,
     request_wrap_kinds: &Arc<RwLock<HashMap<String, Option<u16>>>>,
     cancel: &CancellationToken,
-    message: JsonRpcMessage,
+    mut message: JsonRpcMessage,
     client_pubkey: String,
     event_id: String,
     is_encrypted: bool,
@@ -156,14 +174,18 @@ pub(crate) fn dispatch_inbound(
     client_pmis: Option<Vec<String>>,
     payment_interaction: Option<PaymentInteractionMode>,
     event: Option<Event>,
+    auth_pubkey: Option<PublicKey>,
 ) {
+    let auth_pubkey = auth_pubkey.map(|k| k.to_hex());
     if middlewares.is_empty() {
+        inject_identity(&mut message, auth_pubkey.as_deref());
         // Fast path: behavior-identical to the previous inline forward.
         let _ = tx.send(IncomingRequest {
             message,
             client_pubkey,
             event_id,
             is_encrypted,
+            auth_pubkey,
             event,
         });
         return;
@@ -179,6 +201,7 @@ pub(crate) fn dispatch_inbound(
         client_pubkey,
         request_event_id: event_id,
         is_encrypted,
+        auth_pubkey,
         mirrored_wrap_kind,
         client_pmis,
         payment_interaction,
@@ -358,6 +381,7 @@ mod tests {
             client_pubkey: "client_pk".to_string(),
             request_event_id: event_id.to_string(),
             is_encrypted: false,
+            auth_pubkey: None,
             mirrored_wrap_kind: None,
             client_pmis: None,
             payment_interaction: None,
@@ -479,6 +503,7 @@ mod tests {
             None, // client_pmis
             None, // payment_interaction
             None, // event
+            None, // auth_pubkey
         );
 
         let got = rx.try_recv().expect("empty chain forwards inline");
@@ -650,6 +675,7 @@ mod tests {
             client_pubkey: "client_pk".to_string(),
             request_event_id: event_id.to_string(),
             is_encrypted: false,
+            auth_pubkey: None,
             mirrored_wrap_kind: None,
             client_pmis: None,
             payment_interaction: None,

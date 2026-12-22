@@ -743,6 +743,7 @@ impl AnnouncementManager {
                         client_pubkey: ANNOUNCEMENT_REQUEST_ID.to_string(),
                         event_id: ANNOUNCEMENT_REQUEST_ID.to_string(),
                         is_encrypted: false,
+                        auth_pubkey: None,
                         event: None,
                     });
                 }
@@ -815,6 +816,7 @@ async fn publish_public_announcements(
             client_pubkey: ANNOUNCEMENT_REQUEST_ID.to_string(),
             event_id: ANNOUNCEMENT_REQUEST_ID.to_string(),
             is_encrypted: false,
+            auth_pubkey: None,
             event: None,
         })
         .is_err()
@@ -869,6 +871,7 @@ async fn publish_public_announcements(
             client_pubkey: ANNOUNCEMENT_REQUEST_ID.to_string(),
             event_id: request_id,
             is_encrypted: false,
+            auth_pubkey: None,
             event: None,
         });
     }

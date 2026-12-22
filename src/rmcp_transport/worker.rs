@@ -8,7 +8,7 @@ use crate::core::error::Result;
 use crate::core::types::{JsonRpcMessage, JsonRpcNotification, JsonRpcRequest};
 use crate::transport::client::{NostrClientTransport, NostrClientTransportConfig};
 use crate::transport::server::{
-    ClientPubkey, InboundEvent, NostrServerTransport, NostrServerTransportConfig,
+    AuthPubkey, ClientPubkey, InboundEvent, NostrServerTransport, NostrServerTransportConfig,
 };
 use rmcp::model::GetExtensions;
 use rmcp::transport::worker::{Worker, WorkerContext, WorkerQuitReason};
@@ -210,6 +210,7 @@ impl Worker for NostrServerWorker {
                         mut message,
                         event_id,
                         client_pubkey,
+                        auth_pubkey,
                         event,
                         ..
                     } = incoming;
@@ -244,6 +245,10 @@ impl Worker for NostrServerWorker {
                                 jr.request
                                     .extensions_mut()
                                     .insert(ClientPubkey(client_pubkey.clone()));
+                            }
+                            // CEP-75: the authorized identity, if any.
+                            if let Some(identity) = auth_pubkey {
+                                jr.request.extensions_mut().insert(AuthPubkey(identity));
                             }
                             // Full inbound event (id + sig + pubkey + …) for
                             // handlers that must bind to / store / audit the
