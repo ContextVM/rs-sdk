@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- CEP-75 transport key authorization primitives in `core::authorization`: building and
+  verifying kind `27519` authorization events, the `-32044 Authorization Required` error,
+  discovery tags, and `authPubkey` metadata helpers. The transports do not use them yet.
+
 ### Fixed
 
 - Security: CEP-22 oversized-transfer (and CEP-41 open-stream) frames are only
