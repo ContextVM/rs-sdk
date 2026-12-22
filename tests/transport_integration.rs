@@ -5969,3 +5969,292 @@ async fn response_tags_are_composed_in_canonical_order() {
 
     server.close().await.expect("close server");
 }
+
+// ── CEP-22 fragments and the pubkey allowlist ───────────────────────────────
+
+/// A relay pool that delivers every published event directly to the server,
+/// ignoring subscription filters (models a hostile relay / custom pool).
+struct UnfilteredRelayPool {
+    inner: Arc<MockRelayPool>,
+    tx: tokio::sync::broadcast::Sender<RelayPoolNotification>,
+}
+
+impl UnfilteredRelayPool {
+    fn new(inner: Arc<MockRelayPool>) -> Self {
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        Self { inner, tx }
+    }
+}
+
+#[async_trait]
+impl RelayPoolTrait for UnfilteredRelayPool {
+    async fn connect(&self, relay_urls: &[String]) -> contextvm_sdk::Result<()> {
+        self.inner.connect(relay_urls).await
+    }
+    async fn disconnect(&self) -> contextvm_sdk::Result<()> {
+        self.inner.disconnect().await
+    }
+    async fn publish_event(&self, event: &Event) -> contextvm_sdk::Result<EventId> {
+        let _ = self.tx.send(RelayPoolNotification::Event {
+            relay_url: RelayUrl::parse("wss://evil.relay").expect("hardcoded URL"),
+            subscription_id: SubscriptionId::generate(),
+            event: Box::new(event.clone()),
+        });
+        Ok(event.id)
+    }
+    async fn publish(&self, builder: EventBuilder) -> contextvm_sdk::Result<EventId> {
+        self.inner.publish(builder).await
+    }
+    async fn sign(&self, builder: EventBuilder) -> contextvm_sdk::Result<Event> {
+        self.inner.sign(builder).await
+    }
+    async fn signer(&self) -> contextvm_sdk::Result<Arc<dyn NostrSigner>> {
+        self.inner.signer().await
+    }
+    fn notifications(&self) -> tokio::sync::broadcast::Receiver<RelayPoolNotification> {
+        self.tx.subscribe()
+    }
+    async fn public_key(&self) -> contextvm_sdk::Result<PublicKey> {
+        self.inner.public_key().await
+    }
+    async fn subscribe(&self, _filters: Vec<Filter>) -> contextvm_sdk::Result<()> {
+        Ok(())
+    }
+    async fn publish_to(
+        &self,
+        _urls: &[String],
+        builder: EventBuilder,
+    ) -> contextvm_sdk::Result<EventId> {
+        self.inner.publish(builder).await
+    }
+    async fn fetch_events(
+        &self,
+        filters: Vec<Filter>,
+        timeout: Duration,
+    ) -> contextvm_sdk::Result<Vec<Event>> {
+        self.inner.fetch_events(filters, timeout).await
+    }
+}
+
+/// A key sends a `tools/call` as CEP-22 fragments, each re-labelled with `label`.
+/// Returns the first message the server dispatches, if any.
+async fn relabelled_fragments_message(
+    sender_keys: &Keys,
+    label: &str,
+    exclusions: Vec<CapabilityExclusion>,
+    allow: Option<PublicKey>,
+) -> Option<JsonRpcMessage> {
+    let pool = Arc::new(MockRelayPool::new());
+    let server_pubkey = pool.mock_public_key();
+    let allowed_pk = allow.unwrap_or_else(|| Keys::generate().public_key());
+    let config = NostrServerTransportConfig::default()
+        .with_encryption_mode(EncryptionMode::Disabled)
+        .with_allowed_public_keys(vec![allowed_pk.to_hex()])
+        .with_excluded_capabilities(exclusions);
+    let mut server =
+        NostrServerTransport::with_relay_pool(config, Arc::clone(&pool) as Arc<dyn RelayPoolTrait>)
+            .await
+            .expect("create server transport");
+    let mut server_rx = server.take_message_receiver().expect("server rx");
+    server.start().await.expect("server start");
+    let_event_loops_start().await;
+
+    let token = "big-1";
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+        "params": { "name": "admin", "_meta": { "progressToken": token } }
+    })
+    .to_string();
+    let mut options = OversizedSenderOptions::new(token).with_chunk_size(32);
+    options.needs_accept_handshake = true;
+    for frame in build_oversized_frames(&payload, &options)
+        .expect("build frames")
+        .into_ordered()
+    {
+        let mut wire = serde_json::to_value(JsonRpcMessage::Notification(frame)).expect("json");
+        wire["method"] = serde_json::json!(label);
+        let event = EventBuilder::new(Kind::Custom(CTXVM_MESSAGES_KIND), wire.to_string())
+            .tags([Tag::public_key(server_pubkey)])
+            .sign_with_keys(sender_keys)
+            .expect("sign frame");
+        pool.publish_event(&event).await.expect("publish frame");
+    }
+
+    let message = tokio::time::timeout(Duration::from_millis(500), server_rx.recv())
+        .await
+        .ok()
+        .map(|res| res.expect("server channel closed").message);
+    server.close().await.expect("close");
+    message
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_fragments_do_not_bypass_the_allowlist() {
+    let method_only = |method: &str| {
+        vec![CapabilityExclusion {
+            method: method.to_string(),
+            name: None,
+        }]
+    };
+    let cases = [
+        ("notifications/progress", vec![]),
+        ("notifications/initialized", vec![]),
+        ("initialize", vec![]),
+        ("notifications/cancelled", vec![]),
+        (
+            "notifications/cancelled",
+            method_only("notifications/cancelled"),
+        ),
+        ("tools/list", method_only("tools/list")),
+        (
+            "tools/call",
+            vec![CapabilityExclusion {
+                method: "tools/call".to_string(),
+                name: Some("public".to_string()),
+            }],
+        ),
+    ];
+
+    let mut bypasses = Vec::new();
+    for (label, exclusions) in cases {
+        let stranger = Keys::generate();
+        if relabelled_fragments_message(&stranger, label, exclusions.clone(), None)
+            .await
+            .is_some()
+        {
+            bypasses.push((label, exclusions.len()));
+        }
+    }
+    assert!(
+        bypasses.is_empty(),
+        "dispatched for a key not on the allowlist (label, exclusions): {bypasses:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allowlisted_key_can_still_send_oversized_request() {
+    let allowed = Keys::generate();
+    let message = relabelled_fragments_message(
+        &allowed,
+        "notifications/progress",
+        vec![],
+        Some(allowed.public_key()),
+    )
+    .await
+    .expect("allowlisted sender's reassembled request must dispatch");
+    assert_eq!(message.method(), Some("tools/call"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_frames_require_progress_method() {
+    let sender = Keys::generate();
+    let message = relabelled_fragments_message(
+        &sender,
+        "notifications/initialized",
+        vec![],
+        Some(sender.public_key()),
+    )
+    .await;
+    assert!(
+        message
+            .as_ref()
+            .is_none_or(|m| m.method() != Some("tools/call")),
+        "a frame labelled notifications/initialized must not be reassembled"
+    );
+}
+
+// ── Inbound recipient p-tag validation ──────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gift_wrapped_request_addressed_to_other_server_is_rejected() {
+    let pool = Arc::new(MockRelayPool::new());
+    let server_b_pubkey = pool.mock_public_key();
+    let client_keys = Keys::generate();
+    let server_a_pubkey = Keys::generate().public_key();
+
+    let mut server = NostrServerTransport::with_relay_pool(
+        NostrServerTransportConfig::default()
+            .with_encryption_mode(EncryptionMode::Required)
+            .with_allowed_public_keys(vec![client_keys.public_key().to_hex()]),
+        Arc::clone(&pool) as Arc<dyn RelayPoolTrait>,
+    )
+    .await
+    .expect("create server transport");
+    let mut server_rx = server.take_message_receiver().expect("server rx");
+    server.start().await.expect("server start");
+    let_event_loops_start().await;
+
+    let request = JsonRpcMessage::Request(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: serde_json::json!("forward-1"),
+        method: "tools/call".to_string(),
+        params: None,
+    });
+    let inner = contextvm_sdk::core::serializers::mcp_to_nostr_event(
+        &request,
+        CTXVM_MESSAGES_KIND,
+        BaseTransport::create_recipient_tags(&server_a_pubkey),
+    )
+    .expect("serialize inner")
+    .sign_with_keys(&client_keys)
+    .expect("sign inner");
+    let wrapped = contextvm_sdk::encryption::gift_wrap_single_layer_with_kind(
+        &client_keys,
+        &server_b_pubkey,
+        &serde_json::to_string(&inner).expect("serialize inner event"),
+        GIFT_WRAP_KIND,
+    )
+    .await
+    .expect("wrap");
+    pool.publish_event(&wrapped).await.expect("publish");
+
+    let result = tokio::time::timeout(Duration::from_millis(500), server_rx.recv()).await;
+    assert!(
+        result.is_err(),
+        "an inner event addressed to another server must not dispatch"
+    );
+    server.close().await.expect("close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plaintext_request_addressed_to_other_server_is_rejected() {
+    let mock = Arc::new(MockRelayPool::new());
+    let pool = Arc::new(UnfilteredRelayPool::new(Arc::clone(&mock)));
+    let client_keys = Keys::generate();
+    let server_a_pubkey = Keys::generate().public_key();
+
+    let mut server = NostrServerTransport::with_relay_pool(
+        NostrServerTransportConfig::default()
+            .with_encryption_mode(EncryptionMode::Disabled)
+            .with_allowed_public_keys(vec![client_keys.public_key().to_hex()]),
+        Arc::clone(&pool) as Arc<dyn RelayPoolTrait>,
+    )
+    .await
+    .expect("create server transport");
+    let mut server_rx = server.take_message_receiver().expect("server rx");
+    server.start().await.expect("server start");
+    let_event_loops_start().await;
+
+    let request = JsonRpcMessage::Request(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: serde_json::json!("misdelivered-1"),
+        method: "tools/call".to_string(),
+        params: None,
+    });
+    let event = contextvm_sdk::core::serializers::mcp_to_nostr_event(
+        &request,
+        CTXVM_MESSAGES_KIND,
+        BaseTransport::create_recipient_tags(&server_a_pubkey),
+    )
+    .expect("serialize request")
+    .sign_with_keys(&client_keys)
+    .expect("sign request");
+    pool.publish_event(&event).await.expect("deliver");
+
+    let result = tokio::time::timeout(Duration::from_millis(500), server_rx.recv()).await;
+    assert!(
+        result.is_err(),
+        "a plaintext event addressed to another server must not dispatch"
+    );
+    server.close().await.expect("close");
+}

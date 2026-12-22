@@ -48,7 +48,7 @@ use crate::transport::open_stream::{
 use crate::transport::oversized_transfer::{
     build_oversized_frames, progress_token_string, resolve_safe_chunk_size, OversizedFrame,
     OversizedSenderOptions, OversizedTransferConfig, OversizedTransferReceiver, TransferPolicy,
-    ACCEPT_PROGRESS,
+    ACCEPT_PROGRESS, NOTIFICATIONS_PROGRESS_METHOD,
 };
 
 const LOG_TARGET: &str = "contextvm_sdk::transport::server";
@@ -965,6 +965,7 @@ impl NostrServerTransport {
         let event_loop_handle = tokio::spawn(async move {
             Self::event_loop(
                 relay_pool,
+                pubkey,
                 sessions,
                 event_routes,
                 request_wrap_kinds,
@@ -2627,6 +2628,18 @@ impl NostrServerTransport {
         })
     }
 
+    /// True when `tags` contains a `p` tag naming `pubkey`.
+    fn tags_address_to<'a>(tags: impl Iterator<Item = &'a Tag>, pubkey: &PublicKey) -> bool {
+        let target = pubkey.to_hex();
+        tags.into_iter().any(|tag| {
+            let parts = tag.clone().to_vec();
+            parts.first().map(String::as_str) == Some(tags::PUBKEY)
+                && parts
+                    .get(1)
+                    .is_some_and(|value| value.eq_ignore_ascii_case(&target))
+        })
+    }
+
     /// CEP-22: one watchdog sweep over the per-peer reassembly engines. Reaps
     /// transfers past their hard deadline — local-only (no abort frame is
     /// emitted): the requester's own timeout fails the call, and late frames
@@ -2659,6 +2672,7 @@ impl NostrServerTransport {
     #[allow(clippy::too_many_arguments)]
     async fn event_loop(
         relay_pool: Arc<dyn RelayPoolTrait>,
+        server_pubkey: PublicKey,
         sessions: SessionStore,
         event_routes: ServerEventRouteStore,
         request_wrap_kinds: Arc<RwLock<HashMap<String, Option<u16>>>>,
@@ -2750,11 +2764,23 @@ impl NostrServerTransport {
                 // CEP-19: Drop gift-wraps that violate the configured gift-wrap mode
                 if is_gift_wrap && !gift_wrap_mode.allows_kind(outer_kind) {
                     tracing::warn!(
-                        target: LOG_TARGET,
+                        target = LOG_TARGET,
                         event_id = %event.id.to_hex(),
                         event_kind = outer_kind,
                         configured_mode = ?gift_wrap_mode,
                         "Dropping gift-wrap because it violates gift_wrap_mode policy"
+                    );
+                    continue;
+                }
+
+                // The carrier event must address this server. Relay subscription filters
+                // are not a security boundary (hostile relay / gift-wrap re-wrapping).
+                if !Self::tags_address_to(event.tags.iter(), &server_pubkey) {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        event_id = %event.id.to_hex(),
+                        sender_pubkey = %event.pubkey.to_hex(),
+                        "Dropping event not addressed to this server"
                     );
                     continue;
                 }
@@ -2878,6 +2904,18 @@ impl NostrServerTransport {
                         )
                     };
 
+                // A gift-wrapped inner event must also address this server: a server that
+                // decrypted it can re-wrap the signed inner event to another server.
+                if is_gift_wrap && !Self::tags_address_to(inner_tags.iter(), &server_pubkey) {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        event_id = %event_id,
+                        sender_pubkey = %sender_pubkey,
+                        "Dropping gift-wrapped event whose inner event is not addressed to this server"
+                    );
+                    continue;
+                }
+
                 // Parse MCP message
                 let mcp_msg = match validation::validate_and_parse(&content) {
                     Some(msg) => msg,
@@ -2903,8 +2941,19 @@ impl NostrServerTransport {
                         _ => None,
                     };
 
-                    let is_excluded =
-                        Self::is_capability_excluded(&excluded_capabilities, method, name);
+                    // Transport frames are routed by `params.cvm` whatever their method says,
+                    // and the reassembled request is not checked again, so no exclusion may
+                    // cover them.
+                    let is_fragment = matches!(
+                        &mcp_msg,
+                        JsonRpcMessage::Notification(n)
+                            if (oversized_enabled
+                                && OversizedTransferReceiver::is_oversized_frame(n))
+                                || (open_stream.enabled
+                                    && OpenStreamReceiver::is_open_stream_frame(n))
+                    );
+                    let is_excluded = !is_fragment
+                        && Self::is_capability_excluded(&excluded_capabilities, method, name);
 
                     if !allowed_pubkeys.contains(&sender_pubkey) && !is_excluded {
                         tracing::warn!(
@@ -3093,7 +3142,9 @@ impl NostrServerTransport {
                 // notifications as before.
                 if oversized_enabled {
                     if let JsonRpcMessage::Notification(ref n) = mcp_msg {
-                        if OversizedTransferReceiver::is_oversized_frame(n) {
+                        if n.method == NOTIFICATIONS_PROGRESS_METHOD
+                            && OversizedTransferReceiver::is_oversized_frame(n)
+                        {
                             drop(sessions_w);
                             Self::handle_oversized_frame(
                                 n,
@@ -3132,7 +3183,9 @@ impl NostrServerTransport {
                 // irrelevant. A disabled server forwards the raw notification.
                 if open_stream.enabled {
                     if let JsonRpcMessage::Notification(ref n) = mcp_msg {
-                        if OpenStreamReceiver::is_open_stream_frame(n) {
+                        if n.method == NOTIFICATIONS_PROGRESS_METHOD
+                            && OpenStreamReceiver::is_open_stream_frame(n)
+                        {
                             drop(sessions_w);
                             Self::handle_open_stream_frame(
                                 &open_stream,
