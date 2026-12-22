@@ -394,7 +394,12 @@ impl Worker for NostrClientWorker {
                         if let JsonRpcMessage::Request(ref mut req) = internal_msg {
                             clamp_initialize_protocol_version(req);
                         }
-                        self.transport.send(&internal_msg).await
+                        // A send can wait on a CEP-75 signer prompt, which
+                        // must not hold up shutdown.
+                        tokio::select! {
+                            _ = cancellation_token.cancelled() => break WorkerQuitReason::Cancelled,
+                            sent = self.transport.send(&internal_msg) => sent,
+                        }
                     } else {
                         Err(Self::Error::Validation(
                             "failed converting rmcp client message to internal JSON-RPC".to_string(),

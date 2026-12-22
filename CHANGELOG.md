@@ -15,7 +15,14 @@
   writes `params._meta.authPubkey`. The identity is also available as
   `IncomingRequest::auth_pubkey`, `InboundContext::auth_pubkey` and the `AuthPubkey`
   rmcp request extension. Bindings can be ended through `authorization_handle()` on the
-  server transport or gateway. The client transport does not present authorizations yet.
+  server transport or gateway.
+- CEP-75 on the client transport, opt-in through
+  `NostrClientTransportConfig::with_authorization(ClientAuthorizationConfig::new(signer))`.
+  On `-32044` the client asks the identity signer (any `NostrSigner`, including NIP-46),
+  presents the authorization on an internal `ping` and retries the request once. Supports
+  proactive authorization, renewal, refusal handling, and `authorize()` through
+  `authorization_handle()` on the transport or proxy. The authorization is only sent
+  encrypted unless `allow_plaintext` is set. See `docs/authorization.md`.
 
 ### Changed
 

@@ -6,7 +6,9 @@
 use crate::core::error::{Error, Result};
 use crate::core::types::JsonRpcMessage;
 use crate::payments::client_payments::{with_client_payments, ClientPaymentsOptions};
-use crate::transport::client::{NostrClientTransport, NostrClientTransportConfig};
+use crate::transport::client::{
+    ClientAuthorizationHandle, NostrClientTransport, NostrClientTransportConfig,
+};
 
 /// Configuration for the proxy.
 #[derive(Debug, Clone)]
@@ -96,6 +98,12 @@ impl NostrMCPProxy {
         Ok(())
     }
 
+    /// CEP-75: authorize or inspect authorization. `None` unless
+    /// [`NostrClientTransportConfig::authorization`] was set.
+    pub fn authorization_handle(&self) -> Option<ClientAuthorizationHandle> {
+        self.transport.authorization_handle()
+    }
+
     /// Check if the proxy is active.
     pub fn is_active(&self) -> bool {
         self.is_running
@@ -160,6 +168,7 @@ mod tests {
             open_stream: Default::default(),
             payment_interaction: None,
             pmis: vec![],
+            authorization: None,
         };
 
         let config = ProxyConfig {

@@ -233,6 +233,11 @@ deterministic fakes; real rails are a later phase. See
 [docs/payments.md](docs/payments.md) for both lifecycles, the client shapes,
 and the operational notes.
 
+CEP-75 transport key authorization lets a user's signer authorize a throwaway
+transport key to act for them with one server, so servers see a user identity
+without the signer signing every message. Opt in with `with_authorization` on
+both transport configs; see [docs/authorization.md](docs/authorization.md).
+
 ### Server Transport Config
 
 | Field                    | Default               | Description                              |
@@ -251,6 +256,7 @@ and the operational notes.
 | `profile_metadata`       | `None`                | Profile metadata for kind 0 publication (CEP-23) |
 | `oversized_transfer`     | enabled               | CEP-22 oversized payload transfer config ([guide](docs/oversized-transfer.md)) |
 | `open_stream`            | disabled              | CEP-41 open-stream config; opt-in ([guide](docs/open-stream.md)) |
+| `authorization`          | `None`                | CEP-75 transport key authorization; opt-in ([guide](docs/authorization.md)) |
 
 ### Client Transport Config
 
@@ -266,6 +272,7 @@ and the operational notes.
 | `fallback_operational_relay_urls`  | `None`                     | Relays probed in parallel with CEP-17 discovery |
 | `oversized_transfer`               | enabled                    | CEP-22 oversized payload transfer config ([guide](docs/oversized-transfer.md)) |
 | `open_stream`                      | disabled                   | CEP-41 open-stream config; opt-in ([guide](docs/open-stream.md)) |
+| `authorization`                    | `None`                     | CEP-75 transport key authorization; opt-in ([guide](docs/authorization.md)) |
 
 When `relay_urls` is empty, `start()` runs automatic relay resolution: configured relays > nprofile hints > CEP-17 kind 10002 discovery > fallback probing > bootstrap defaults.
 

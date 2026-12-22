@@ -77,6 +77,7 @@ pub use relay::{RelayPool, RelayPoolTrait};
 
 // ── Transport (client) ──────────────────────────────────────────────
 pub use transport::client::{
+    AuthorizationDescriptionContext, ClientAuthorizationConfig, ClientAuthorizationHandle,
     ClientCorrelationStore, NostrClientTransport, NostrClientTransportConfig,
 };
 
