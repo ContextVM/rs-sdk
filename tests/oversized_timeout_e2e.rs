@@ -30,8 +30,10 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResult, ContentBlock, ErrorData, Implementation,
     ServerCapabilities,
 };
-use rmcp::service::ServiceError;
-use rmcp::{schemars, tool, tool_handler, tool_router, ClientHandler, ServerHandler, ServiceExt};
+use rmcp::service::{RunningService, ServiceError};
+use rmcp::{
+    schemars, tool, tool_handler, tool_router, ClientHandler, RoleClient, ServerHandler, ServiceExt,
+};
 
 // ── harness ──────────────────────────────────────────────────────────────────
 
@@ -399,7 +401,11 @@ async fn spawn_greybox_call(
     server_pubkey: &PublicKey,
     idle: Duration,
     max_total: Duration,
-) -> tokio::task::JoinHandle<(Result<CallToolResult, ServiceError>, Duration)> {
+) -> tokio::task::JoinHandle<(
+    Result<CallToolResult, ServiceError>,
+    Duration,
+    RunningService<RoleClient, DemoClient>,
+)> {
     let client_transport = NostrClientTransport::with_relay_pool(
         NostrClientTransportConfig::default()
             .with_relay_urls(vec!["wss://mock.relay".to_string()])
@@ -426,9 +432,9 @@ async fn spawn_greybox_call(
                 progress_aware_options(idle, max_total),
             )
             .await;
-        // Keep the running service alive until the call settles.
-        drop(client);
-        (result, started.elapsed())
+        // Hand the service back: dropping it here can discard the queued
+        // timeout cancellation before it is published.
+        (result, started.elapsed(), client)
     })
 }
 
@@ -874,7 +880,7 @@ async fn oversized_stalled_transfer_trips_idle_timeout() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    let (result, elapsed) = call.await.expect("join call task");
+    let (result, elapsed, _client) = call.await.expect("join call task");
     match result {
         Err(ServiceError::Timeout { timeout }) => assert_eq!(timeout, idle, "idle timer fired"),
         other => panic!("expected idle Timeout, got {other:?}"),
@@ -925,7 +931,7 @@ async fn oversized_trickle_trips_max_total_timeout() {
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
-    let (result, elapsed) = call.await.expect("join call task");
+    let (result, elapsed, _client) = call.await.expect("join call task");
     match result {
         Err(ServiceError::Timeout { timeout }) => {
             assert_eq!(timeout, max_total, "max-total timer fired")
