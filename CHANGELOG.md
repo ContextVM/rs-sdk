@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Security: CEP-22 oversized-transfer (and CEP-41 open-stream) frames are only
+  recognized as `notifications/progress` and are never covered by allowlist
+  capability exclusions. This closes an allowlist bypass where a key that is not
+  on the allowlist could have a reassembled request dispatched by labelling
+  fragments with an exempt method such as `notifications/initialized`.
+- Security: inbound server events must address the server's public key via a `p`
+  tag. Plaintext events, gift-wrap envelopes, and verified gift-wrap inner events
+  that do not address the server are dropped, preventing cross-server replay via
+  re-wrapping and misdelivery by relays outside subscription filters.
+- Open-stream `ping`, `pong`, and `abort` control frames are allowed from an
+  existing stream owner even when that client is not on the allowlist, keeping
+  public streaming tools' keepalive alive; new transfers from unlisted clients
+  remain blocked.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added

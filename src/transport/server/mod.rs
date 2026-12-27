@@ -48,7 +48,7 @@ use crate::transport::open_stream::{
 use crate::transport::oversized_transfer::{
     build_oversized_frames, progress_token_string, resolve_safe_chunk_size, OversizedFrame,
     OversizedSenderOptions, OversizedTransferConfig, OversizedTransferReceiver, TransferPolicy,
-    ACCEPT_PROGRESS,
+    ACCEPT_PROGRESS, NOTIFICATIONS_PROGRESS_METHOD,
 };
 
 const LOG_TARGET: &str = "contextvm_sdk::transport::server";
@@ -230,6 +230,22 @@ impl ServerOpenStreamState {
     /// routing and the worker's extensions injection).
     fn writer_for(&self, event_id: &str) -> Option<OpenStreamWriter> {
         self.lock_slots().get(event_id).map(|s| s.writer.clone())
+    }
+
+    /// True when `sender_pubkey` already owns the open stream identified by
+    /// `progress_token`, either as a server→client writer or a client→server
+    /// reader session.
+    async fn owns_stream(&self, sender_pubkey: &str, progress_token: &str) -> bool {
+        if let Some(event_id) = self.event_id_for_token(sender_pubkey, progress_token) {
+            if self.writer_for(&event_id).is_some() {
+                return true;
+            }
+        }
+
+        let store = self.receiver.lock().await;
+        store
+            .peek(sender_pubkey)
+            .is_some_and(|receiver| receiver.get_session(progress_token).is_some())
     }
 
     /// Composite key for the per-client writer-token index.
@@ -965,6 +981,7 @@ impl NostrServerTransport {
         let event_loop_handle = tokio::spawn(async move {
             Self::event_loop(
                 relay_pool,
+                pubkey,
                 sessions,
                 event_routes,
                 request_wrap_kinds,
@@ -2627,6 +2644,18 @@ impl NostrServerTransport {
         })
     }
 
+    /// True when `tags` contains a `p` tag naming `pubkey`.
+    fn tags_address_to<'a>(tags: impl Iterator<Item = &'a Tag>, pubkey: &PublicKey) -> bool {
+        let target = pubkey.to_hex();
+        tags.into_iter().any(|tag| {
+            let parts = tag.clone().to_vec();
+            parts.first().map(String::as_str) == Some(tags::PUBKEY)
+                && parts
+                    .get(1)
+                    .is_some_and(|value| value.eq_ignore_ascii_case(&target))
+        })
+    }
+
     /// CEP-22: one watchdog sweep over the per-peer reassembly engines. Reaps
     /// transfers past their hard deadline — local-only (no abort frame is
     /// emitted): the requester's own timeout fails the call, and late frames
@@ -2659,6 +2688,7 @@ impl NostrServerTransport {
     #[allow(clippy::too_many_arguments)]
     async fn event_loop(
         relay_pool: Arc<dyn RelayPoolTrait>,
+        server_pubkey: PublicKey,
         sessions: SessionStore,
         event_routes: ServerEventRouteStore,
         request_wrap_kinds: Arc<RwLock<HashMap<String, Option<u16>>>>,
@@ -2755,6 +2785,18 @@ impl NostrServerTransport {
                         event_kind = outer_kind,
                         configured_mode = ?gift_wrap_mode,
                         "Dropping gift-wrap because it violates gift_wrap_mode policy"
+                    );
+                    continue;
+                }
+
+                // The carrier event must address this server. Relay subscription filters
+                // are not a security boundary (hostile relay / gift-wrap re-wrapping).
+                if !Self::tags_address_to(event.tags.iter(), &server_pubkey) {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        event_id = %event.id.to_hex(),
+                        sender_pubkey = %event.pubkey.to_hex(),
+                        "Dropping event not addressed to this server"
                     );
                     continue;
                 }
@@ -2878,6 +2920,18 @@ impl NostrServerTransport {
                         )
                     };
 
+                // A gift-wrapped inner event must also address this server: a server that
+                // decrypted it can re-wrap the signed inner event to another server.
+                if is_gift_wrap && !Self::tags_address_to(inner_tags.iter(), &server_pubkey) {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        event_id = %event_id,
+                        sender_pubkey = %sender_pubkey,
+                        "Dropping gift-wrapped event whose inner event is not addressed to this server"
+                    );
+                    continue;
+                }
+
                 // Parse MCP message
                 let mcp_msg = match validation::validate_and_parse(&content) {
                     Some(msg) => msg,
@@ -2903,10 +2957,60 @@ impl NostrServerTransport {
                         _ => None,
                     };
 
-                    let is_excluded =
-                        Self::is_capability_excluded(&excluded_capabilities, method, name);
+                    // Fragment payloads never use capability exclusions, whatever
+                    // method label a sender puts on them.
+                    let is_fragment = matches!(
+                        &mcp_msg,
+                        JsonRpcMessage::Notification(n)
+                            if (oversized_enabled
+                                && OversizedTransferReceiver::is_oversized_frame(n))
+                                || (open_stream.enabled
+                                    && OpenStreamReceiver::is_open_stream_frame(n))
+                    );
+                    let is_excluded = !is_fragment
+                        && Self::is_capability_excluded(&excluded_capabilities, method, name);
+                    // Existing stream owners may still send liveness/termination
+                    // control frames on notifications/progress for a public streaming
+                    // tool; new transfers and other methods stay subject to the allowlist.
+                    let is_unlisted = !allowed_pubkeys.contains(&sender_pubkey);
+                    let is_owned_stream_control =
+                        if is_unlisted && !is_excluded && open_stream.enabled {
+                            match &mcp_msg {
+                                JsonRpcMessage::Notification(n)
+                                    if n.method == NOTIFICATIONS_PROGRESS_METHOD =>
+                                {
+                                    let frame = open_stream_frame_from_notification(n);
+                                    let token = n
+                                        .params
+                                        .as_ref()
+                                        .and_then(|p| p.get("progressToken"))
+                                        .and_then(progress_token_string);
+                                    match (frame, token) {
+                                        (
+                                            Some(
+                                                OpenStreamFrame::Ping { .. }
+                                                | OpenStreamFrame::Pong { .. }
+                                                | OpenStreamFrame::Abort { .. },
+                                            ),
+                                            Some(token),
+                                        ) => {
+                                            open_stream
+                                                .owns_stream(&sender_pubkey, token.as_str())
+                                                .await
+                                        }
+                                        _ => false,
+                                    }
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
 
-                    if !allowed_pubkeys.contains(&sender_pubkey) && !is_excluded {
+                    if !allowed_pubkeys.contains(&sender_pubkey)
+                        && !is_excluded
+                        && !is_owned_stream_control
+                    {
                         tracing::warn!(
                             target: LOG_TARGET,
                             sender_pubkey = %sender_pubkey,
@@ -3093,7 +3197,9 @@ impl NostrServerTransport {
                 // notifications as before.
                 if oversized_enabled {
                     if let JsonRpcMessage::Notification(ref n) = mcp_msg {
-                        if OversizedTransferReceiver::is_oversized_frame(n) {
+                        if n.method == NOTIFICATIONS_PROGRESS_METHOD
+                            && OversizedTransferReceiver::is_oversized_frame(n)
+                        {
                             drop(sessions_w);
                             Self::handle_oversized_frame(
                                 n,
@@ -3132,7 +3238,9 @@ impl NostrServerTransport {
                 // irrelevant. A disabled server forwards the raw notification.
                 if open_stream.enabled {
                     if let JsonRpcMessage::Notification(ref n) = mcp_msg {
-                        if OpenStreamReceiver::is_open_stream_frame(n) {
+                        if n.method == NOTIFICATIONS_PROGRESS_METHOD
+                            && OpenStreamReceiver::is_open_stream_frame(n)
+                        {
                             drop(sessions_w);
                             Self::handle_open_stream_frame(
                                 &open_stream,
