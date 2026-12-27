@@ -22,6 +22,7 @@ use contextvm_sdk::core::types::{EncryptionMode, GiftWrapMode, PaymentInteractio
 use contextvm_sdk::relay::mock::MockRelayPool;
 use contextvm_sdk::transport::base::BaseTransport;
 use contextvm_sdk::transport::client::{NostrClientTransport, NostrClientTransportConfig};
+use contextvm_sdk::transport::open_stream::{OpenStreamConfig, OpenStreamFrame};
 use contextvm_sdk::transport::oversized_transfer::{
     build_oversized_frames, OversizedFrame, OversizedSenderOptions, OversizedTransferConfig,
 };
@@ -6257,4 +6258,150 @@ async fn plaintext_request_addressed_to_other_server_is_rejected() {
         "a plaintext event addressed to another server must not dispatch"
     );
     server.close().await.expect("close");
+}
+
+// ── Open-stream keepalive control frames for public streaming tools ─────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlisted_stream_owner_can_send_open_stream_control_frames() {
+    let pool = Arc::new(MockRelayPool::new());
+    let server_pubkey = pool.mock_public_key();
+    let client_keys = Keys::generate();
+    let allowed_pk = Keys::generate().public_key();
+
+    let mut server = NostrServerTransport::with_relay_pool(
+        NostrServerTransportConfig::default()
+            .with_encryption_mode(EncryptionMode::Disabled)
+            .with_allowed_public_keys(vec![allowed_pk.to_hex()])
+            .with_excluded_capabilities(vec![CapabilityExclusion {
+                method: "tools/call".to_string(),
+                name: Some("public".to_string()),
+            }])
+            .with_open_stream(OpenStreamConfig::default().with_enabled(true)),
+        Arc::clone(&pool) as Arc<dyn RelayPoolTrait>,
+    )
+    .await
+    .expect("create server transport");
+    let mut server_rx = server.take_message_receiver().expect("server rx");
+    server.start().await.expect("server start");
+    let_event_loops_start().await;
+
+    let request = JsonRpcMessage::Request(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: serde_json::json!("public-stream-1"),
+        method: "tools/call".to_string(),
+        params: Some(serde_json::json!({
+            "name": "public",
+            "arguments": {},
+            "_meta": { "progressToken": "public-token" }
+        })),
+    });
+    let request_event = contextvm_sdk::core::serializers::mcp_to_nostr_event(
+        &request,
+        CTXVM_MESSAGES_KIND,
+        BaseTransport::create_recipient_tags(&server_pubkey),
+    )
+    .expect("serialize request")
+    .sign_with_keys(&client_keys)
+    .expect("sign request");
+    pool.publish_event(&request_event)
+        .await
+        .expect("deliver request");
+    tokio::time::timeout(Duration::from_millis(500), server_rx.recv())
+        .await
+        .expect("public request must reach the handler")
+        .expect("server channel closed");
+
+    let ping = JsonRpcMessage::Notification(
+        OpenStreamFrame::Ping {
+            nonce: "owner-ping".to_string(),
+        }
+        .into_progress_notification("public-token", 2, None)
+        .expect("build ping"),
+    );
+    let ping_event = contextvm_sdk::core::serializers::mcp_to_nostr_event(
+        &ping,
+        CTXVM_MESSAGES_KIND,
+        BaseTransport::create_recipient_tags(&server_pubkey),
+    )
+    .expect("serialize ping")
+    .sign_with_keys(&client_keys)
+    .expect("sign ping");
+    pool.publish_event(&ping_event).await.expect("deliver ping");
+
+    let mut saw_pong = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < deadline {
+        for event in pool.stored_events().await {
+            if event.content.contains("owner-ping")
+                && event.content.contains("\"frameType\":\"pong\"")
+            {
+                saw_pong = true;
+                break;
+            }
+        }
+        if saw_pong {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_pong,
+        "an unlisted existing stream owner's ping must reach the writer and produce a pong"
+    );
+
+    // A new transfer from the same unlisted sender is still rejected.
+    let start = JsonRpcMessage::Notification(
+        OpenStreamFrame::Start { content_type: None }
+            .into_progress_notification("new-public-token", 1, None)
+            .expect("build start"),
+    );
+    let start_event = contextvm_sdk::core::serializers::mcp_to_nostr_event(
+        &start,
+        CTXVM_MESSAGES_KIND,
+        BaseTransport::create_recipient_tags(&server_pubkey),
+    )
+    .expect("serialize start")
+    .sign_with_keys(&client_keys)
+    .expect("sign start");
+    let stored_before = pool.stored_events().await.len();
+    pool.publish_event(&start_event)
+        .await
+        .expect("deliver start");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let new_events = pool.stored_events().await;
+    assert!(
+        !new_events[stored_before..].iter().any(
+            |event| event.pubkey == server_pubkey && event.content.contains("new-public-token")
+        ),
+        "an unlisted sender must not start a new open stream"
+    );
+
+    // A non-progress method carrying open-stream cvm data is not an open-stream
+    // control frame: it must not reach the consumer via the ownership exception.
+    let mut disguised = OpenStreamFrame::Ping {
+        nonce: "disguised".to_string(),
+    }
+    .into_progress_notification("public-token", 4, None)
+    .expect("build disguised");
+    disguised.method = "notifications/owner-frame-probe".to_string();
+    let disguised_event = contextvm_sdk::core::serializers::mcp_to_nostr_event(
+        &JsonRpcMessage::Notification(disguised),
+        CTXVM_MESSAGES_KIND,
+        BaseTransport::create_recipient_tags(&server_pubkey),
+    )
+    .expect("serialize disguised")
+    .sign_with_keys(&client_keys)
+    .expect("sign disguised");
+    pool.publish_event(&disguised_event)
+        .await
+        .expect("deliver disguised");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), server_rx.recv())
+            .await
+            .is_err(),
+        "non-progress methods with open-stream cvm data must not bypass the allowlist"
+    );
+
+    server.close().await.expect("close server");
 }

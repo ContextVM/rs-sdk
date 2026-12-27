@@ -13,6 +13,10 @@
   tag. Plaintext events, gift-wrap envelopes, and verified gift-wrap inner events
   that do not address the server are dropped, preventing cross-server replay via
   re-wrapping and misdelivery by relays outside subscription filters.
+- Open-stream `ping`, `pong`, and `abort` control frames are allowed from an
+  existing stream owner even when that client is not on the allowlist, keeping
+  public streaming tools' keepalive alive; new transfers from unlisted clients
+  remain blocked.
 
 ## [0.3.0] - 2026-12-02
 

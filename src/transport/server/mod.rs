@@ -232,6 +232,22 @@ impl ServerOpenStreamState {
         self.lock_slots().get(event_id).map(|s| s.writer.clone())
     }
 
+    /// True when `sender_pubkey` already owns the open stream identified by
+    /// `progress_token`, either as a server→client writer or a client→server
+    /// reader session.
+    async fn owns_stream(&self, sender_pubkey: &str, progress_token: &str) -> bool {
+        if let Some(event_id) = self.event_id_for_token(sender_pubkey, progress_token) {
+            if self.writer_for(&event_id).is_some() {
+                return true;
+            }
+        }
+
+        let store = self.receiver.lock().await;
+        store
+            .peek(sender_pubkey)
+            .is_some_and(|receiver| receiver.get_session(progress_token).is_some())
+    }
+
     /// Composite key for the per-client writer-token index.
     ///
     /// The progress token is only unique *within* a peer — rmcp mints it from a
@@ -2764,7 +2780,7 @@ impl NostrServerTransport {
                 // CEP-19: Drop gift-wraps that violate the configured gift-wrap mode
                 if is_gift_wrap && !gift_wrap_mode.allows_kind(outer_kind) {
                     tracing::warn!(
-                        target = LOG_TARGET,
+                        target: LOG_TARGET,
                         event_id = %event.id.to_hex(),
                         event_kind = outer_kind,
                         configured_mode = ?gift_wrap_mode,
@@ -2941,9 +2957,8 @@ impl NostrServerTransport {
                         _ => None,
                     };
 
-                    // Transport frames are routed by `params.cvm` whatever their method says,
-                    // and the reassembled request is not checked again, so no exclusion may
-                    // cover them.
+                    // Fragment payloads never use capability exclusions, whatever
+                    // method label a sender puts on them.
                     let is_fragment = matches!(
                         &mcp_msg,
                         JsonRpcMessage::Notification(n)
@@ -2954,8 +2969,48 @@ impl NostrServerTransport {
                     );
                     let is_excluded = !is_fragment
                         && Self::is_capability_excluded(&excluded_capabilities, method, name);
+                    // Existing stream owners may still send liveness/termination
+                    // control frames on notifications/progress for a public streaming
+                    // tool; new transfers and other methods stay subject to the allowlist.
+                    let is_unlisted = !allowed_pubkeys.contains(&sender_pubkey);
+                    let is_owned_stream_control =
+                        if is_unlisted && !is_excluded && open_stream.enabled {
+                            match &mcp_msg {
+                                JsonRpcMessage::Notification(n)
+                                    if n.method == NOTIFICATIONS_PROGRESS_METHOD =>
+                                {
+                                    let frame = open_stream_frame_from_notification(n);
+                                    let token = n
+                                        .params
+                                        .as_ref()
+                                        .and_then(|p| p.get("progressToken"))
+                                        .and_then(progress_token_string);
+                                    match (frame, token) {
+                                        (
+                                            Some(
+                                                OpenStreamFrame::Ping { .. }
+                                                | OpenStreamFrame::Pong { .. }
+                                                | OpenStreamFrame::Abort { .. },
+                                            ),
+                                            Some(token),
+                                        ) => {
+                                            open_stream
+                                                .owns_stream(&sender_pubkey, token.as_str())
+                                                .await
+                                        }
+                                        _ => false,
+                                    }
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
 
-                    if !allowed_pubkeys.contains(&sender_pubkey) && !is_excluded {
+                    if !allowed_pubkeys.contains(&sender_pubkey)
+                        && !is_excluded
+                        && !is_owned_stream_control
+                    {
                         tracing::warn!(
                             target: LOG_TARGET,
                             sender_pubkey = %sender_pubkey,
