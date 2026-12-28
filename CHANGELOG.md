@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- C ABI `cvm_*_ch_recv_timeout` calls now include receiver lock acquisition in
+  the timeout. A zero timeout polls immediately and returns `CVM_TIMEOUT` if
+  the receiver is busy or the open channel is empty.
 - Security: CEP-22 oversized-transfer (and CEP-41 open-stream) frames are only
   recognized as `notifications/progress` and are never covered by allowlist
   capability exclusions. This closes an allowlist bypass where a key that is not

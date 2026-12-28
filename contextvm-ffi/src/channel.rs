@@ -9,6 +9,7 @@ use crate::types::*;
 
 use std::os::raw::c_char;
 use std::time::Duration;
+use tokio::sync::mpsc::{error::TryRecvError, UnboundedReceiver};
 use tokio::sync::Mutex;
 
 // ─── Wrappers that combine transport + receiver ────────────────────────
@@ -154,11 +155,8 @@ pub extern "C" fn cvm_server_ch_recv_timeout(
         }
     };
 
-    match global_runtime().block_on(async {
-        let mut receiver = channel.receiver.lock().await;
-        tokio::time::timeout(Duration::from_secs(timeout_secs), receiver.recv()).await
-    }) {
-        Ok(Some(incoming)) => {
+    match recv_timeout(&channel.receiver, timeout_secs) {
+        Ok(incoming) => {
             if !out_req.is_null() {
                 unsafe {
                     *out_req = FfiIncomingRequest {
@@ -171,24 +169,8 @@ pub extern "C" fn cvm_server_ch_recv_timeout(
             }
             true
         }
-        Ok(None) => {
-            set_error(
-                error,
-                FfiError {
-                    code: crate::error::ErrorCode::Transport,
-                    message: "channel closed".into(),
-                },
-            );
-            false
-        }
-        Err(_) => {
-            set_error(
-                error,
-                FfiError {
-                    code: crate::error::ErrorCode::Timeout,
-                    message: "receive timed out".into(),
-                },
-            );
+        Err(err) => {
+            set_error(error, err);
             false
         }
     }
@@ -704,11 +686,8 @@ pub extern "C" fn cvm_client_ch_recv_timeout(
         }
     };
 
-    match global_runtime().block_on(async {
-        let mut receiver = channel.receiver.lock().await;
-        tokio::time::timeout(Duration::from_secs(timeout_secs), receiver.recv()).await
-    }) {
-        Ok(Some(message)) => {
+    match recv_timeout(&channel.receiver, timeout_secs) {
+        Ok(message) => {
             if !out_msg.is_null() {
                 unsafe {
                     *out_msg = message_to_ffi(&message);
@@ -716,24 +695,8 @@ pub extern "C" fn cvm_client_ch_recv_timeout(
             }
             true
         }
-        Ok(None) => {
-            set_error(
-                error,
-                FfiError {
-                    code: crate::error::ErrorCode::Transport,
-                    message: "channel closed".into(),
-                },
-            );
-            false
-        }
-        Err(_) => {
-            set_error(
-                error,
-                FfiError {
-                    code: crate::error::ErrorCode::Timeout,
-                    message: "receive timed out".into(),
-                },
-            );
+        Err(err) => {
+            set_error(error, err);
             false
         }
     }
@@ -971,11 +934,8 @@ pub extern "C" fn cvm_gateway_ch_recv_timeout(
         }
     };
 
-    match global_runtime().block_on(async {
-        let mut receiver = channel.receiver.lock().await;
-        tokio::time::timeout(Duration::from_secs(timeout_secs), receiver.recv()).await
-    }) {
-        Ok(Some(incoming)) => {
+    match recv_timeout(&channel.receiver, timeout_secs) {
+        Ok(incoming) => {
             if !out_req.is_null() {
                 unsafe {
                     *out_req = FfiIncomingRequest {
@@ -988,24 +948,8 @@ pub extern "C" fn cvm_gateway_ch_recv_timeout(
             }
             true
         }
-        Ok(None) => {
-            set_error(
-                error,
-                FfiError {
-                    code: crate::error::ErrorCode::Transport,
-                    message: "channel closed".into(),
-                },
-            );
-            false
-        }
-        Err(_) => {
-            set_error(
-                error,
-                FfiError {
-                    code: crate::error::ErrorCode::Timeout,
-                    message: "receive timed out".into(),
-                },
-            );
+        Err(err) => {
+            set_error(error, err);
             false
         }
     }
@@ -1319,11 +1263,8 @@ pub extern "C" fn cvm_proxy_ch_recv_timeout(
         }
     };
 
-    match global_runtime().block_on(async {
-        let mut receiver = channel.receiver.lock().await;
-        tokio::time::timeout(Duration::from_secs(timeout_secs), receiver.recv()).await
-    }) {
-        Ok(Some(message)) => {
+    match recv_timeout(&channel.receiver, timeout_secs) {
+        Ok(message) => {
             if !out_msg.is_null() {
                 unsafe {
                     *out_msg = message_to_ffi(&message);
@@ -1331,24 +1272,8 @@ pub extern "C" fn cvm_proxy_ch_recv_timeout(
             }
             true
         }
-        Ok(None) => {
-            set_error(
-                error,
-                FfiError {
-                    code: crate::error::ErrorCode::Transport,
-                    message: "channel closed".into(),
-                },
-            );
-            false
-        }
-        Err(_) => {
-            set_error(
-                error,
-                FfiError {
-                    code: crate::error::ErrorCode::Timeout,
-                    message: "receive timed out".into(),
-                },
-            );
+        Err(err) => {
+            set_error(error, err);
             false
         }
     }
@@ -1404,6 +1329,37 @@ pub extern "C" fn cvm_proxy_ch_stop(handle: FfiHandle, error: *mut *mut FfiError
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────
+
+fn recv_timeout<T>(
+    receiver: &Mutex<UnboundedReceiver<T>>,
+    timeout_secs: u64,
+) -> Result<T, FfiError> {
+    let timeout = || FfiError {
+        code: ErrorCode::Timeout,
+        message: "receive timed out".into(),
+    };
+    let closed = || FfiError {
+        code: ErrorCode::Transport,
+        message: "channel closed".into(),
+    };
+
+    if timeout_secs == 0 {
+        let mut receiver = receiver.try_lock().map_err(|_| timeout())?;
+        return receiver.try_recv().map_err(|err| match err {
+            TryRecvError::Empty => timeout(),
+            TryRecvError::Disconnected => closed(),
+        });
+    }
+
+    global_runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+            receiver.lock().await.recv().await
+        })
+        .await
+        .map_err(|_| timeout())?
+        .ok_or_else(closed)
+    })
+}
 
 fn get_keys(handle: FfiHandle, error: *mut *mut FfiError) -> Option<contextvm_sdk::signer::Keys> {
     match kv::get::<contextvm_sdk::signer::Keys>(handle) {
@@ -1587,6 +1543,156 @@ mod tests {
 
     mod timeout_tests {
         use super::*;
+        use contextvm_sdk::gateway::{GatewayConfig, NostrMCPGateway};
+        use contextvm_sdk::proxy::{NostrMCPProxy, ProxyConfig};
+        use contextvm_sdk::signer::Keys;
+        use contextvm_sdk::{
+            JsonRpcMessage, JsonRpcNotification, NostrClientTransport, NostrClientTransportConfig,
+            NostrServerTransport,
+        };
+        use std::ptr;
+        use tokio::sync::mpsc::unbounded_channel;
+
+        type Recv<T> = extern "C" fn(FfiHandle, u64, *mut T, *mut *mut FfiError) -> bool;
+
+        fn check_recv<T, Out>(
+            handle: FfiHandle,
+            receiver: &Mutex<UnboundedReceiver<T>>,
+            recv: Recv<Out>,
+            close: impl FnOnce(),
+        ) {
+            let expect_error = |secs, expected| {
+                let mut error = ptr::null_mut();
+                assert!(!recv(handle, secs, ptr::null_mut(), &mut error));
+                let code = cvm_error_code(error);
+                cvm_error_free(error);
+                assert_eq!(code, expected);
+            };
+
+            expect_error(0, ErrorCode::Timeout);
+            close();
+            expect_error(0, ErrorCode::Transport);
+            expect_error(1, ErrorCode::Transport);
+
+            // Release the guard on watchdog expiry so a blocking regression can unwind.
+            let guard = receiver.try_lock().unwrap();
+            std::thread::scope(|scope| {
+                let (done, completed) = std::sync::mpsc::channel();
+                scope.spawn(move || {
+                    expect_error(0, ErrorCode::Timeout);
+                    expect_error(1, ErrorCode::Timeout);
+                    done.send(()).unwrap();
+                });
+                let result = completed.recv_timeout(Duration::from_secs(10));
+                drop(guard);
+                result.unwrap();
+            });
+            assert!(kv::remove(handle));
+        }
+
+        #[test]
+        fn server_and_gateway_recv_timeout() {
+            let keys = Keys::generate();
+            let runtime = global_runtime();
+            let transport = runtime
+                .block_on(NostrServerTransport::new(keys.clone(), Default::default()))
+                .unwrap();
+            let gateway = runtime
+                .block_on(NostrMCPGateway::new(
+                    keys,
+                    GatewayConfig::new(Default::default()),
+                ))
+                .unwrap();
+
+            let (tx, rx) = unbounded_channel();
+            let handle = kv::insert(ServerChannel {
+                transport: Mutex::new(transport),
+                receiver: Mutex::new(rx),
+            });
+            let server = kv::get::<ServerChannel>(handle).unwrap();
+            check_recv(handle, &server.receiver, cvm_server_ch_recv_timeout, || {
+                drop(tx)
+            });
+
+            let (tx, rx) = unbounded_channel();
+            let handle = kv::insert(GatewayChannel {
+                gateway: Mutex::new(gateway),
+                receiver: Mutex::new(rx),
+            });
+            let gateway = kv::get::<GatewayChannel>(handle).unwrap();
+            check_recv(
+                handle,
+                &gateway.receiver,
+                cvm_gateway_ch_recv_timeout,
+                || drop(tx),
+            );
+        }
+
+        fn check_buffered(
+            handle: FfiHandle,
+            sender: tokio::sync::mpsc::UnboundedSender<JsonRpcMessage>,
+            recv: Recv<FfiJsonRpcMessage>,
+        ) {
+            let send = || {
+                sender
+                    .send(JsonRpcMessage::Notification(JsonRpcNotification {
+                        jsonrpc: "2.0".into(),
+                        method: "notifications/initialized".into(),
+                        params: None,
+                    }))
+                    .unwrap();
+            };
+            let poll = |secs| {
+                let mut out = std::mem::MaybeUninit::uninit();
+                let mut error = ptr::null_mut();
+                assert!(recv(handle, secs, out.as_mut_ptr(), &mut error));
+                assert!(error.is_null());
+                let message = unsafe { out.assume_init() };
+                assert_eq!(message.msg_type, JSON_RPC_TYPE_NOTIFICATION);
+                cvm_message_free(message);
+            };
+            send();
+            poll(0);
+            send();
+            poll(1);
+            send();
+            drop(sender);
+            poll(0);
+        }
+
+        #[test]
+        fn client_and_proxy_recv_timeout() {
+            let keys = Keys::generate();
+            let config = NostrClientTransportConfig::default()
+                .with_server_pubkey(Keys::generate().public_key().to_hex());
+            let runtime = global_runtime();
+            let transport = runtime
+                .block_on(NostrClientTransport::new(keys.clone(), config.clone()))
+                .unwrap();
+            let proxy = runtime
+                .block_on(NostrMCPProxy::new(keys, ProxyConfig::new(config)))
+                .unwrap();
+
+            let (tx, rx) = unbounded_channel();
+            let handle = kv::insert(ClientChannel {
+                transport: Mutex::new(transport),
+                receiver: Mutex::new(rx),
+            });
+            let client = kv::get::<ClientChannel>(handle).unwrap();
+            check_recv(handle, &client.receiver, cvm_client_ch_recv_timeout, || {
+                check_buffered(handle, tx, cvm_client_ch_recv_timeout)
+            });
+
+            let (tx, rx) = unbounded_channel();
+            let handle = kv::insert(ProxyChannel {
+                proxy: Mutex::new(proxy),
+                receiver: Mutex::new(rx),
+            });
+            let proxy = kv::get::<ProxyChannel>(handle).unwrap();
+            check_recv(handle, &proxy.receiver, cvm_proxy_ch_recv_timeout, || {
+                check_buffered(handle, tx, cvm_proxy_ch_recv_timeout)
+            });
+        }
 
         #[test]
         fn test_server_recv_timeout_invalid_handle() {
