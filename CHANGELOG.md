@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- C ABI `cvm_*_ch_recv_timeout` calls now include receiver lock acquisition in
+  the timeout. A zero timeout polls immediately and returns `CVM_TIMEOUT` if
+  the receiver is busy or the open channel is empty.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
