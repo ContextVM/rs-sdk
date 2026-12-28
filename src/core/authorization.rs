@@ -37,13 +37,16 @@ pub const AUTHORIZATION_CLOCK_SKEW_SECS: u64 = 60;
 /// The `_meta` key carrying the authorized identity to the MCP application.
 pub const AUTH_PUBKEY_META_KEY: &str = "authPubkey";
 
+const TYP_TAG: &str = "typ";
+/// The `typ` claim that sets this CEP's events apart from other kind 27519 tokens.
+const TYP_VALUE: &str = "cep-75";
 const AUD_TAG: &str = "aud";
 const CNF_TAG: &str = "cnf";
 const EXP_TAG: &str = "exp";
 
 /// The only tags an authorization event may carry. `scope` is reserved for an
 /// extension this SDK does not implement, so it is rejected like any other.
-const CLAIM_TAGS: [&str; 3] = [AUD_TAG, CNF_TAG, EXP_TAG];
+const CLAIM_TAGS: [&str; 4] = [TYP_TAG, AUD_TAG, CNF_TAG, EXP_TAG];
 
 /// Whether a server requires authorization or merely accepts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,7 +119,10 @@ pub enum AuthorizationVerificationError {
     /// The event is not kind 27519.
     #[error("unexpected event kind {0}")]
     WrongKind(u16),
-    /// The event carries a tag other than `aud`, `cnf` and `exp`.
+    /// Not exactly one `typ` tag with value `cep-75`.
+    #[error("typ is not cep-75")]
+    Type,
+    /// The event carries a tag other than `typ`, `aud`, `cnf` and `exp`.
     #[error("unsupported tag {0:?}")]
     UnsupportedTag(String),
     /// Not exactly one `aud` tag naming this server.
@@ -187,6 +193,7 @@ pub fn build_authorization_event(
     let expires_at = created_at.as_secs().saturating_add(lifetime_secs.max(1));
     EventBuilder::new(Kind::Custom(TRANSPORT_AUTHORIZATION_KIND), content)
         .tags([
+            custom_tag(TYP_TAG, TYP_VALUE),
             custom_tag(AUD_TAG, server_pubkey.to_hex()),
             custom_tag(CNF_TAG, transport_pubkey.to_hex()),
             custom_tag(EXP_TAG, expires_at.to_string()),
@@ -196,7 +203,7 @@ pub fn build_authorization_event(
 }
 
 /// Checks that a signer returned the event the client asked for: signed by the
-/// requested identity, with the same `aud`, `cnf` and `exp` and no other tags.
+/// requested identity, with the same `typ`, `aud`, `cnf` and `exp` and no other tags.
 /// A client MUST discard the event otherwise.
 pub fn matches_authorization_request(signed: &Event, requested: &UnsignedEvent) -> bool {
     signed.kind == requested.kind
@@ -233,6 +240,9 @@ pub fn verify_authorization_event(
         }
     }
 
+    if single_tag_value(&event.tags, TYP_TAG) != Some(TYP_VALUE) {
+        return Err(Rejected::Type);
+    }
     if single_tag_value(&event.tags, AUD_TAG) != Some(params.server_pubkey.to_hex().as_str()) {
         return Err(Rejected::Audience);
     }
@@ -495,6 +505,7 @@ mod tests {
 
         fn claims(&self) -> Vec<Vec<String>> {
             vec![
+                vec!["typ".into(), "cep-75".into()],
                 vec!["aud".into(), self.server.to_hex()],
                 vec!["cnf".into(), self.transport.to_hex()],
                 vec!["exp".into(), (NOW + LIFETIME).to_string()],
@@ -611,7 +622,7 @@ mod tests {
         // Signed within the skew, with `exp` after `now` but not after `created_at`.
         let f = Fixture::new();
         let mut claims = f.claims();
-        claims[2][1] = (NOW + 30).to_string();
+        claims[3][1] = (NOW + 30).to_string();
         let event = EventBuilder::new(Kind::Custom(TRANSPORT_AUTHORIZATION_KIND), "")
             .tags(claims.into_iter().map(|t| Tag::parse(t).unwrap()))
             .custom_created_at(Timestamp::from(NOW + 30))
@@ -648,9 +659,10 @@ mod tests {
         let f = Fixture::new();
         let other = Keys::generate().public_key().to_hex();
         for (index, expected) in [
-            (0, Rejected::Audience),
-            (1, Rejected::TransportKey),
-            (2, Rejected::MalformedExpiry),
+            (0, Rejected::Type),
+            (1, Rejected::Audience),
+            (2, Rejected::TransportKey),
+            (3, Rejected::MalformedExpiry),
         ] {
             let mut missing = f.claims();
             missing.remove(index);
@@ -665,7 +677,7 @@ mod tests {
             assert_eq!(f.verify(&f.sign_tags(valueless)), Err(expected.clone()));
 
             let mut wrong = f.claims();
-            wrong[index][1] = if index == 2 {
+            wrong[index][1] = if index == 3 {
                 "soon".to_string()
             } else {
                 other.clone()
@@ -680,7 +692,7 @@ mod tests {
             "99999999999999999999",
         ] {
             let mut claims = f.claims();
-            claims[2][1] = exp.to_string();
+            claims[3][1] = exp.to_string();
             assert_eq!(
                 f.verify(&f.sign_tags(claims)),
                 Err(Rejected::MalformedExpiry),

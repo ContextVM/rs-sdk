@@ -22,8 +22,8 @@ use contextvm_sdk::transport::server::{
     TransportAuthorizationHandle,
 };
 use contextvm_sdk::{
-    JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, RelayPoolTrait,
-    ServerInfo,
+    JsonRpcError, JsonRpcErrorResponse, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse, RelayPoolTrait, ServerInfo,
 };
 use nostr_sdk::prelude::*;
 use nostr_sdk::signer::{SignerBackend, SignerError};
@@ -153,6 +153,8 @@ struct Setup {
     client: NostrClientTransportConfig,
     server_payments: Option<ServerPaymentsOptions>,
     client_payments: bool,
+    /// The server application answers `ping` with `-32601`.
+    no_ping: bool,
 }
 
 fn server_config(authorization: TransportAuthorizationConfig) -> NostrServerTransportConfig {
@@ -179,6 +181,7 @@ fn setup(signer: &TestSigner) -> Setup {
             .with_authorization(ClientAuthorizationConfig::new(signer.clone())),
         server_payments: None,
         client_payments: false,
+        no_ping: false,
     }
 }
 
@@ -213,6 +216,7 @@ impl Setup {
 
         let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
         let log = seen.clone();
+        let no_ping = self.no_ping;
         tokio::spawn(async move {
             while let Some(incoming) = server_rx.recv().await {
                 let JsonRpcMessage::Request(request) = &incoming.message else {
@@ -221,11 +225,23 @@ impl Setup {
                 log.lock().unwrap().push(Seen {
                     method: request.method.clone(),
                 });
-                let response = JsonRpcMessage::Response(JsonRpcResponse {
-                    jsonrpc: "2.0".to_string(),
-                    id: request.id.clone(),
-                    result: json!({ "identity": incoming.auth_pubkey }),
-                });
+                let response = if no_ping && request.method == "ping" {
+                    JsonRpcMessage::ErrorResponse(JsonRpcErrorResponse {
+                        jsonrpc: "2.0".to_string(),
+                        id: request.id.clone(),
+                        error: JsonRpcError {
+                            code: -32601,
+                            message: "Method not found".to_string(),
+                            data: None,
+                        },
+                    })
+                } else {
+                    JsonRpcMessage::Response(JsonRpcResponse {
+                        jsonrpc: "2.0".to_string(),
+                        id: request.id.clone(),
+                        result: json!({ "identity": incoming.auth_pubkey }),
+                    })
+                };
                 server
                     .send_response(&incoming.event_id, response)
                     .await
@@ -399,6 +415,18 @@ async fn a_refusal_stops_prompting_until_authorize_is_called() {
     assert!(handle.has_authorization());
     assert_authorized(&fx.roundtrip(call(3)).await, 3, &signer);
     assert_eq!(signer.prompts(), 2);
+}
+
+#[tokio::test]
+async fn a_server_without_ping_still_confirms_the_binding() {
+    let signer = TestSigner::new();
+    let mut s = setup(&signer);
+    s.no_ping = true;
+    let fx = s.start().await;
+
+    let handle = fx.client.authorization_handle().expect("configured");
+    handle.authorize().await.expect("authorize");
+    assert!(handle.has_authorization());
 }
 
 #[tokio::test]

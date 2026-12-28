@@ -2,7 +2,8 @@
 
 A ContextVM client signs its traffic with a transport key, which may be
 throwaway. CEP-75 lets a user's signer authorize that key to act for them with
-one server, with a short-lived kind `27519` event. The server verifies it, binds
+one server, with a short-lived kind `27519` event carrying the tags `typ`
+(`cep-75`), `aud` (server), `cnf` (transport key) and `exp`. The server verifies it, binds
 the transport key to the user, and hands the user's pubkey to the application.
 The signer is asked once per session rather than once per message.
 
@@ -61,7 +62,8 @@ call `end_binding` or `end_bindings_for_identity`.
 Bindings live in memory. After a restart or eviction the client is asked again.
 
 Raw transport applications (without rmcp) must answer `ping`: clients present
-their authorization on one.
+their authorization on one. Any answer other than `-32044`, errors included,
+confirms it.
 
 ## Client setup
 

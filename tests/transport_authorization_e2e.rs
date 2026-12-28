@@ -782,3 +782,37 @@ async fn relabelled_fragments_do_not_bypass_an_allowlist() {
         fx.server.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn an_authorization_without_the_type_claim_is_rejected() {
+    let identity = Keys::generate();
+    let server = Keys::generate().public_key();
+    let transport = Keys::generate().public_key();
+    let now = Timestamp::now();
+    let exp = (now.as_secs() + 600).to_string();
+    let event = EventBuilder::new(Kind::Custom(27519), "")
+        .tags(
+            [
+                ["aud".to_string(), server.to_hex()],
+                ["cnf".to_string(), transport.to_hex()],
+                ["exp".to_string(), exp],
+            ]
+            .map(|tag| Tag::parse(tag).expect("tag")),
+        )
+        .custom_created_at(now)
+        .sign_with_keys(&identity)
+        .expect("sign");
+    let result = contextvm_sdk::core::authorization::verify_authorization_event(
+        &event,
+        &contextvm_sdk::core::authorization::AuthorizationVerificationParams {
+            server_pubkey: server,
+            transport_pubkey: transport,
+            now,
+            max_lifetime_secs: 86_400,
+        },
+    );
+    assert_eq!(
+        result,
+        Err(contextvm_sdk::core::authorization::AuthorizationVerificationError::Type)
+    );
+}

@@ -780,10 +780,11 @@ impl ClientSendParts {
         let (request, generation, retried) = match tracked {
             None => return Some(message),
             Some(Tracked::Ping(answer)) => {
-                let _ = answer.send(match (&message, required) {
-                    (JsonRpcMessage::Response(_), _) => PingAnswer::Ok,
-                    (_, Some(_)) => PingAnswer::AuthorizationRequired,
-                    _ => PingAnswer::Failed,
+                // Any answer but -32044 means the server took the key as bound:
+                // a server need not implement `ping`.
+                let _ = answer.send(match required {
+                    Some(_) => PingAnswer::AuthorizationRequired,
+                    None => PingAnswer::Ok,
                 });
                 return None;
             }
