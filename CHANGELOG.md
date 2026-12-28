@@ -2,6 +2,34 @@
 
 ## [Unreleased]
 
+### Added
+
+- CEP-75 transport key authorization primitives in `core::authorization`: building and
+  verifying kind `27519` authorization events, the `-32044 Authorization Required` error,
+  discovery tags, and `authPubkey` metadata helpers.
+- CEP-75 on the server transport, opt-in through
+  `NostrServerTransportConfig::with_authorization(TransportAuthorizationConfig::new(mode))`.
+  The server verifies `authorization` tags before any allowlist check (allowlists then
+  list user identities), binds transport keys to identities, answers `-32044` with a
+  rate limit, advertises `support_authorization` / `authorization_max_lifetime`, and
+  writes `params._meta.authPubkey`. The identity is also available as
+  `IncomingRequest::auth_pubkey`, `InboundContext::auth_pubkey` and the `AuthPubkey`
+  rmcp request extension. Bindings can be ended through `authorization_handle()` on the
+  server transport or gateway.
+- CEP-75 on the client transport, opt-in through
+  `NostrClientTransportConfig::with_authorization(ClientAuthorizationConfig::new(signer))`.
+  On `-32044` the client asks the identity signer (any `NostrSigner`, including NIP-46),
+  presents the authorization on an internal `ping` and retries the request once. Supports
+  proactive authorization, renewal, refusal handling, and `authorize()` through
+  `authorization_handle()` on the transport or proxy. The authorization is only sent
+  encrypted unless `allow_plaintext` is set. See `docs/authorization.md`.
+
+### Changed
+
+- The server transport now strips a client-supplied `params._meta.authPubkey` from every
+  inbound request and notification, whether or not CEP-75 is configured.
+- `authorization` tags are no longer captured as peer discovery tags.
+
 ### Fixed
 
 - Security: CEP-22 oversized-transfer (and CEP-41 open-stream) frames are only

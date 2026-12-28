@@ -6,7 +6,9 @@
 use crate::core::error::{Error, Result};
 use crate::core::types::JsonRpcMessage;
 use crate::payments::{with_server_payments, ServerPaymentsOptions};
-use crate::transport::server::{IncomingRequest, NostrServerTransport, NostrServerTransportConfig};
+use crate::transport::server::{
+    IncomingRequest, NostrServerTransport, NostrServerTransportConfig, TransportAuthorizationHandle,
+};
 
 /// Configuration for the gateway.
 #[derive(Debug, Clone)]
@@ -84,6 +86,12 @@ impl NostrMCPGateway {
     /// Send a response back to the client for a given request.
     pub async fn send_response(&self, event_id: &str, response: JsonRpcMessage) -> Result<()> {
         self.transport.send_response(event_id, response).await
+    }
+
+    /// CEP-75: a handle for ending transport key bindings, when
+    /// `nostr_config` enables authorization.
+    pub fn authorization_handle(&self) -> Option<TransportAuthorizationHandle> {
+        self.transport.authorization_handle()
     }
 
     /// Publish server announcement.
@@ -172,6 +180,7 @@ mod tests {
             profile_metadata: None,
             oversized_transfer: Default::default(),
             open_stream: Default::default(),
+            authorization: None,
         };
 
         let config = GatewayConfig {

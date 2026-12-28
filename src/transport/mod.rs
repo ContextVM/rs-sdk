@@ -10,7 +10,11 @@ pub mod open_stream;
 pub mod oversized_transfer;
 pub mod server;
 
-pub use client::{ClientCorrelationStore, NostrClientTransport, NostrClientTransportConfig};
+pub use client::{
+    AuthorizationDescriptionContext, ClientAuthorizationConfig, ClientAuthorizationHandle,
+    ClientCorrelationStore, NostrClientTransport, NostrClientTransportConfig,
+    DEFAULT_CLIENT_AUTHORIZATION_LIFETIME_SECS,
+};
 pub use discovery_tags::*;
 pub use open_stream::{
     OpenStreamConfig, OpenStreamError, OpenStreamFrame, OpenStreamRegistry,

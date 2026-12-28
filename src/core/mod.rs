@@ -1,5 +1,6 @@
-//! Core module: constants, types, errors, serializers, and validation.
+//! Core module: constants, types, errors, serializers, validation, and authorization.
 
+pub mod authorization;
 pub mod constants;
 pub mod error;
 pub mod serializers;

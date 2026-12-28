@@ -8,7 +8,7 @@ use crate::core::error::Result;
 use crate::core::types::{JsonRpcMessage, JsonRpcNotification, JsonRpcRequest};
 use crate::transport::client::{NostrClientTransport, NostrClientTransportConfig};
 use crate::transport::server::{
-    ClientPubkey, InboundEvent, NostrServerTransport, NostrServerTransportConfig,
+    AuthPubkey, ClientPubkey, InboundEvent, NostrServerTransport, NostrServerTransportConfig,
 };
 use rmcp::model::GetExtensions;
 use rmcp::transport::worker::{Worker, WorkerContext, WorkerQuitReason};
@@ -210,6 +210,7 @@ impl Worker for NostrServerWorker {
                         mut message,
                         event_id,
                         client_pubkey,
+                        auth_pubkey,
                         event,
                         ..
                     } = incoming;
@@ -244,6 +245,10 @@ impl Worker for NostrServerWorker {
                                 jr.request
                                     .extensions_mut()
                                     .insert(ClientPubkey(client_pubkey.clone()));
+                            }
+                            // CEP-75: the authorized identity, if any.
+                            if let Some(identity) = auth_pubkey {
+                                jr.request.extensions_mut().insert(AuthPubkey(identity));
                             }
                             // Full inbound event (id + sig + pubkey + …) for
                             // handlers that must bind to / store / audit the
@@ -389,7 +394,12 @@ impl Worker for NostrClientWorker {
                         if let JsonRpcMessage::Request(ref mut req) = internal_msg {
                             clamp_initialize_protocol_version(req);
                         }
-                        self.transport.send(&internal_msg).await
+                        // A send can wait on a CEP-75 signer prompt, which
+                        // must not hold up shutdown.
+                        tokio::select! {
+                            _ = cancellation_token.cancelled() => break WorkerQuitReason::Cancelled,
+                            sent = self.transport.send(&internal_msg) => sent,
+                        }
                     } else {
                         Err(Self::Error::Validation(
                             "failed converting rmcp client message to internal JSON-RPC".to_string(),

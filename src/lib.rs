@@ -77,6 +77,7 @@ pub use relay::{RelayPool, RelayPoolTrait};
 
 // ── Transport (client) ──────────────────────────────────────────────
 pub use transport::client::{
+    AuthorizationDescriptionContext, ClientAuthorizationConfig, ClientAuthorizationHandle,
     ClientCorrelationStore, NostrClientTransport, NostrClientTransportConfig,
 };
 
@@ -85,9 +86,9 @@ pub use transport::discovery_tags::{DiscoveredPeerCapabilities, PeerCapabilities
 
 // ── Transport (server) ──────────────────────────────────────────────
 pub use transport::server::{
-    ClientPubkey, InboundContext, InboundEvent, InboundMiddleware, IncomingRequest, Next,
-    NostrServerTransport, NostrServerTransportConfig, RouteEntry, ServerEventRouteStore,
-    SessionSnapshot, SessionStore,
+    AuthPubkey, ClientPubkey, InboundContext, InboundEvent, InboundMiddleware, IncomingRequest,
+    Next, NostrServerTransport, NostrServerTransportConfig, RouteEntry, ServerEventRouteStore,
+    SessionSnapshot, SessionStore, TransportAuthorizationConfig, TransportAuthorizationHandle,
 };
 
 // ── Payments (CEP-8) ─────────────────────────────────────────────────

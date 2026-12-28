@@ -18,6 +18,9 @@ pub const EPHEMERAL_GIFT_WRAP_KIND: u16 = 21059;
 /// Replaceable relay list metadata event following NIP-65 (CEP-17)
 pub const RELAY_LIST_METADATA_KIND: u16 = 10002;
 
+/// CEP-75 transport key authorization event (a Nostr Web Token, kind 27519)
+pub const TRANSPORT_AUTHORIZATION_KIND: u16 = 27519;
+
 /// Server announcement (addressable, kind 11316)
 pub const SERVER_ANNOUNCEMENT_KIND: u16 = 11316;
 
@@ -82,6 +85,15 @@ pub mod tags {
 
     /// CEP-8 optional bearer-asset change tag (type/name only; never produced by this SDK).
     pub const CHANGE: &str = "change";
+
+    /// CEP-75 tag carrying a serialized transport key authorization event.
+    pub const AUTHORIZATION: &str = "authorization";
+
+    /// CEP-75 discovery tag: `required` or `optional`.
+    pub const SUPPORT_AUTHORIZATION: &str = "support_authorization";
+
+    /// CEP-75 discovery tag: the longest authorization lifetime the server accepts, in seconds.
+    pub const AUTHORIZATION_MAX_LIFETIME: &str = "authorization_max_lifetime";
 }
 
 /// Maximum message size (1MB)
@@ -179,6 +191,8 @@ const _: () = {
     assert!(EPHEMERAL_GIFT_WRAP_KIND < 30000);
     assert!(CTXVM_MESSAGES_KIND >= 20000);
     assert!(CTXVM_MESSAGES_KIND < 30000);
+    assert!(TRANSPORT_AUTHORIZATION_KIND >= 20000);
+    assert!(TRANSPORT_AUTHORIZATION_KIND < 30000);
     // Replaceable events: 10000 <= kind < 20000
     assert!(RELAY_LIST_METADATA_KIND >= 10000);
     assert!(RELAY_LIST_METADATA_KIND < 20000);
@@ -199,6 +213,7 @@ mod tests {
         assert_eq!(RESOURCES_LIST_KIND, 11318);
         assert_eq!(RESOURCETEMPLATES_LIST_KIND, 11319);
         assert_eq!(PROMPTS_LIST_KIND, 11320);
+        assert_eq!(TRANSPORT_AUTHORIZATION_KIND, 27519);
     }
 
     #[test]
@@ -225,6 +240,12 @@ mod tests {
         assert_eq!(tags::PAYMENT_INTERACTION, "payment_interaction");
         assert_eq!(tags::DIRECT_PAYMENT, "direct_payment");
         assert_eq!(tags::CHANGE, "change");
+        assert_eq!(tags::AUTHORIZATION, "authorization");
+        assert_eq!(tags::SUPPORT_AUTHORIZATION, "support_authorization");
+        assert_eq!(
+            tags::AUTHORIZATION_MAX_LIFETIME,
+            "authorization_max_lifetime"
+        );
     }
 
     #[test]

@@ -9,8 +9,9 @@ use nostr_sdk::prelude::*;
 use crate::core::constants::tags;
 use crate::payments::tags::parse_pmi_tag;
 
-/// Routing tag names that are excluded from discovery tags.
-const NON_DISCOVERY_TAG_NAMES: &[&str] = &["p", "e"];
+/// Tag names that are excluded from discovery tags: routing, and the CEP-75
+/// `authorization` credential, which is private to one message.
+const NON_DISCOVERY_TAG_NAMES: &[&str] = &["p", "e", tags::AUTHORIZATION];
 
 /// Capability flags learned from inbound peer discovery tags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,7 +37,8 @@ pub fn has_single_tag(tags: &[Tag], name: &str) -> bool {
     })
 }
 
-/// Filters out routing tags (`p`, `e`) and returns cloned discovery tags.
+/// Filters out routing tags (`p`, `e`) and the CEP-75 `authorization` tag and
+/// returns cloned discovery tags.
 ///
 /// Mirrors TS SDK `getDiscoveryTags()`.
 pub fn get_discovery_tags(tags: &[Tag]) -> Vec<Tag> {
@@ -167,6 +169,14 @@ mod tests {
         assert_eq!(discovery.len(), 2);
         assert_eq!(tag_name(&discovery[0]), "support_encryption");
         assert_eq!(tag_name(&discovery[1]), "name");
+    }
+
+    #[test]
+    fn get_discovery_tags_excludes_authorization() {
+        let tags = vec![make_tag(&["authorization", "{}"]), make_tag(&["name", "S"])];
+        let discovery = get_discovery_tags(&tags);
+        assert_eq!(discovery.len(), 1);
+        assert_eq!(tag_name(&discovery[0]), "name");
     }
 
     #[test]

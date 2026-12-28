@@ -109,6 +109,18 @@ name = "payments_explicit_gating_e2e"
 required-features = ["test-utils"]
 
 [[test]]
+name = "transport_authorization_e2e"
+required-features = ["test-utils"]
+
+[[test]]
+name = "transport_authorization_client_e2e"
+required-features = ["test-utils"]
+
+[[test]]
+name = "transport_authorization_rmcp_e2e"
+required-features = ["rmcp", "test-utils"]
+
+[[test]]
 name = "payments_server_e2e"
 required-features = ["test-utils"]
 

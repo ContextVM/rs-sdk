@@ -3,11 +3,17 @@
 //! Connects to a remote MCP server over Nostr. Sends JSON-RPC requests as
 //! kind 25910 events, correlates responses via `e` tag.
 
+pub mod authorization;
 pub mod correlation_store;
 pub mod relay_resolution;
 pub mod server_identity;
 pub mod server_relay_discovery;
 
+pub use authorization::{
+    AuthorizationDescriptionContext, ClientAuthorizationConfig, ClientAuthorizationHandle,
+    DEFAULT_CLIENT_AUTHORIZATION_LIFETIME_SECS,
+};
+use authorization::{ClientAuthorization, ServerAuthorizationInfo};
 pub use correlation_store::ClientCorrelationStore;
 
 use std::collections::{HashMap, VecDeque};
@@ -22,6 +28,7 @@ use tokio::sync::oneshot;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::core::authorization::AuthorizationMode;
 use crate::core::constants::*;
 use crate::core::error::Result;
 use crate::core::serializers;
@@ -97,6 +104,9 @@ pub struct NostrClientTransportConfig {
     /// [`NostrClientTransport::set_client_pmis`] wins on any later call. Emitted as
     /// `pmi` tags on every outbound request (they are not one-shot).
     pub pmis: Vec<String>,
+    /// CEP-75: authorize the transport key to act for a user when a server
+    /// requires it. `None` (the default) passes `-32044` to the caller.
+    pub authorization: Option<ClientAuthorizationConfig>,
 }
 
 impl Default for NostrClientTransportConfig {
@@ -114,6 +124,7 @@ impl Default for NostrClientTransportConfig {
             open_stream: OpenStreamConfig::default(),
             payment_interaction: None,
             pmis: vec![],
+            authorization: None,
         }
     }
 }
@@ -142,6 +153,11 @@ impl NostrClientTransportConfig {
     /// Set the relay URLs to connect to.
     pub fn with_relay_urls(mut self, urls: Vec<String>) -> Self {
         self.relay_urls = urls;
+        self
+    }
+    /// Enable CEP-75 transport key authorization.
+    pub fn with_authorization(mut self, config: ClientAuthorizationConfig) -> Self {
+        self.authorization = Some(config);
         self
     }
     /// Set the correlation-retention TTL.
@@ -294,6 +310,10 @@ pub struct NostrClientTransport {
     /// [`with_client_payments`](crate::payments::client_payments) before
     /// [`start`](Self::start) and invoked from the fixed inbound/outbound hooks.
     client_payments: Option<Arc<ClientPaymentsEngine>>,
+    /// CEP-75 state; `None` when authorization is not configured.
+    authorization: Option<Arc<ClientAuthorization>>,
+    /// CEP-75: what the server has advertised.
+    server_authorization: Arc<Mutex<ServerAuthorizationInfo>>,
 }
 
 /// CEP-41: a cheap, shareable handle to a client transport's open-stream state,
@@ -467,7 +487,14 @@ impl NostrClientTransport {
             ..Default::default()
         }));
 
+        let authorization = config
+            .authorization
+            .clone()
+            .map(|authorization| Arc::new(ClientAuthorization::new(authorization)));
+
         Ok(Self {
+            authorization,
+            server_authorization: Arc::default(),
             base: BaseTransport {
                 relay_pool,
                 encryption_mode: config.encryption_mode,
@@ -556,7 +583,14 @@ impl NostrClientTransport {
             ..Default::default()
         }));
 
+        let authorization = config
+            .authorization
+            .clone()
+            .map(|authorization| Arc::new(ClientAuthorization::new(authorization)));
+
         Ok(Self {
+            authorization,
+            server_authorization: Arc::default(),
             base: BaseTransport {
                 relay_pool,
                 encryption_mode: config.encryption_mode,
@@ -670,6 +704,11 @@ impl NostrClientTransport {
         let open_stream_enabled = self.config.open_stream.enabled;
         let timeout = self.config.timeout;
         let client_payments = self.client_payments.clone();
+        let server_authorization = self.server_authorization.clone();
+        let authorizing = self
+            .authorization
+            .is_some()
+            .then(|| self.send_parts().detached());
         let token = self.cancellation_token.child_token();
 
         self.event_loop_handle = Some(tokio::spawn(async move {
@@ -694,6 +733,8 @@ impl NostrClientTransport {
                 open_stream_enabled,
                 timeout,
                 client_payments,
+                server_authorization,
+                authorizing,
                 token,
             )
             .await;
@@ -704,6 +745,9 @@ impl NostrClientTransport {
             relay_count = self.config.relay_urls.len(),
             "Client transport event loop spawned"
         );
+        if let Some(authorization) = &self.authorization {
+            authorization.mark_started();
+        }
         Ok(())
     }
 
@@ -715,6 +759,9 @@ impl NostrClientTransport {
             engine.dispose();
         }
         self.cancellation_token.cancel();
+        if let Some(authorization) = &self.authorization {
+            authorization.clear();
+        }
         if let Some(handle) = self.event_loop_handle.take() {
             let _ = handle.await;
         }
@@ -787,7 +834,31 @@ impl NostrClientTransport {
             pending_outbound_open_stream: Arc::clone(&self.pending_outbound_open_stream),
             open_stream_registry: Arc::clone(&self.open_stream_registry),
             message_tx: self.message_tx.clone(),
+            authorization: self.authorization.clone(),
+            server_authorization: Arc::clone(&self.server_authorization),
+            cancel: self.cancellation_token.clone(),
         }
+    }
+
+    // ── CEP-75 transport key authorization ────────────────────────
+
+    /// CEP-75: a handle to authorize or inspect authorization, usable after the
+    /// transport is moved into an rmcp service. `None` when not configured.
+    pub fn authorization_handle(&self) -> Option<ClientAuthorizationHandle> {
+        self.authorization.as_ref()?;
+        Some(ClientAuthorizationHandle {
+            parts: self.send_parts().detached(),
+        })
+    }
+
+    /// CEP-75: the server's `support_authorization` advertisement, if learned.
+    pub fn server_authorization_support(&self) -> Option<AuthorizationMode> {
+        self.send_parts().server_authorization().support
+    }
+
+    /// CEP-75: the server's `authorization_max_lifetime`, if learned.
+    pub fn server_authorization_max_lifetime(&self) -> Option<u64> {
+        self.send_parts().server_authorization().max_lifetime_secs
     }
 
     /// Whether [`start`](Self::start) has run (the event loop exists).
@@ -951,6 +1022,8 @@ impl NostrClientTransport {
         open_stream_enabled: bool,
         timeout: Duration,
         client_payments: Option<Arc<ClientPaymentsEngine>>,
+        server_authorization: Arc<Mutex<ServerAuthorizationInfo>>,
+        authorizing: Option<ClientSendParts>,
         cancel: CancellationToken,
     ) {
         let mut notifications = relay_pool.notifications();
@@ -1001,11 +1074,18 @@ impl NostrClientTransport {
                         open_stream_enabled,
                         &client_payments,
                         &relay_pool,
+                        &server_authorization,
+                        &authorizing,
                     )
                     .await;
                 }
                 _ = sweep_timer.tick() => {
                     let swept = pending.sweep_expired(timeout).await;
+                    if let Some(authorization) =
+                        authorizing.as_ref().and_then(|a| a.authorization.as_ref())
+                    {
+                        authorization.forget_swept(&pending).await;
+                    }
                     if swept > 0 {
                         tracing::warn!(
                             target: LOG_TARGET,
@@ -1483,6 +1563,8 @@ impl NostrClientTransport {
         open_stream_enabled: bool,
         client_payments: &Option<Arc<ClientPaymentsEngine>>,
         relay_pool: &Arc<dyn RelayPoolTrait>,
+        server_authorization: &Mutex<ServerAuthorizationInfo>,
+        authorizing: &Option<ClientSendParts>,
     ) {
         let event = match notification {
             RelayPoolNotification::Event { event, .. } => event,
@@ -1614,6 +1696,11 @@ impl NostrClientTransport {
 
         // CEP-35: learn server capabilities from discovery tags
         Self::learn_server_discovery(discovered_caps, init_event, negotiation, &source_event);
+        // CEP-75: authorization discovery tags.
+        server_authorization
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .learn(&verified_tags);
 
         // CEP-19: learn ephemeral support from server
         if Self::should_learn_ephemeral_support(
@@ -1775,6 +1862,8 @@ impl NostrClientTransport {
                         if let Some(deliverable) = Self::consume_terminal_response(
                             pending,
                             client_payments,
+                            authorizing,
+                            tx,
                             e_tag.as_deref(),
                             message,
                         )
@@ -1864,6 +1953,8 @@ impl NostrClientTransport {
                 if let Some(deliverable) = Self::consume_terminal_response(
                     pending,
                     client_payments,
+                    authorizing,
+                    tx,
                     e_tag.as_deref(),
                     mcp_msg,
                 )
@@ -1919,6 +2010,8 @@ impl NostrClientTransport {
     async fn consume_terminal_response(
         pending: &ClientCorrelationStore,
         client_payments: &Option<Arc<ClientPaymentsEngine>>,
+        authorizing: &Option<ClientSendParts>,
+        tx: &tokio::sync::mpsc::UnboundedSender<JsonRpcMessage>,
         e_tag: Option<&str>,
         message: JsonRpcMessage,
     ) -> Option<JsonRpcMessage> {
@@ -1928,6 +2021,13 @@ impl NostrClientTransport {
                 Some(correlated_id),
             ) => pending.remove(correlated_id).await,
             _ => None,
+        };
+        // CEP-75 runs first: a rejection that is retried is not terminal.
+        let message = match (authorizing, e_tag) {
+            (Some(parts), Some(e_tag)) => {
+                parts.intercept_response(e_tag, entry.as_ref(), message, tx, client_payments)?
+            }
+            _ => message,
         };
         match client_payments {
             Some(engine) => engine.on_terminal_response(entry, e_tag, message),
@@ -2021,6 +2121,12 @@ pub(crate) struct ClientSendParts {
     open_stream_registry: Arc<AsyncMutex<OpenStreamRegistry>>,
     /// The consumer channel sender (stateless initialize emulation).
     message_tx: Option<tokio::sync::mpsc::UnboundedSender<JsonRpcMessage>>,
+    /// CEP-75 state, when configured.
+    authorization: Option<Arc<ClientAuthorization>>,
+    /// CEP-75: what the server has advertised.
+    server_authorization: Arc<Mutex<ServerAuthorizationInfo>>,
+    /// The transport's cancellation token.
+    cancel: CancellationToken,
 }
 
 impl ClientSendParts {
@@ -2031,6 +2137,14 @@ impl ClientSendParts {
             relay_pool: Arc::clone(&self.relay_pool),
             encryption_mode: self.config.encryption_mode,
             is_connected: true,
+        }
+    }
+
+    /// The JSON-RPC id the response to `req` should reach the consumer with.
+    fn response_id(&self, event_id: &EventId, req: &JsonRpcRequest) -> serde_json::Value {
+        match &self.authorization {
+            Some(authorization) => authorization.track(&event_id.to_hex(), req),
+            None => req.id.clone(),
         }
     }
 
@@ -2270,6 +2384,19 @@ impl ClientSendParts {
             }
         }
 
+        // CEP-75: authorize first when proactive, renew when due, and keep a
+        // cancellation pointed at a retried request.
+        let rewritten = match &self.authorization {
+            Some(authorization) => {
+                if message.is_request() {
+                    self.authorize_before_request().await;
+                }
+                authorization.outbound(message)
+            }
+            None => std::borrow::Cow::Borrowed(message),
+        };
+        let message = rewritten.as_ref();
+
         let is_request = message.is_request();
 
         // CEP-41: bind a pending `call_tool_stream` placeholder to this request's
@@ -2295,6 +2422,12 @@ impl ClientSendParts {
             }
         }
 
+        self.send_wire(message).await
+    }
+
+    /// Compose, fragment if needed, and publish. A CEP-75 retry enters here.
+    async fn send_wire(&self, message: &JsonRpcMessage) -> Result<()> {
+        let is_request = message.is_request();
         let base_tags = BaseTransport::create_recipient_tags(&self.server_pubkey);
         let discovery_tags = if is_request {
             self.get_pending_client_discovery_tags()
@@ -2480,7 +2613,7 @@ impl ClientSendParts {
             self.pending_requests
                 .register(
                     event_id.to_hex(),
-                    req.id.clone(),
+                    self.response_id(&event_id, req),
                     is_initialize,
                     request_progress_token(req),
                 )
@@ -2532,6 +2665,8 @@ impl ClientSendParts {
         discovery_sent: bool,
         pending_payment_interaction: Option<PaymentInteractionMode>,
     ) -> Result<()> {
+        self.authorize_before_fragments().await;
+
         // The handshake is required until the server is known to support oversized
         // transfer; once learned, chunks start immediately (no accept slot).
         let needs_accept = !self
@@ -2641,7 +2776,7 @@ impl ClientSendParts {
             self.pending_requests
                 .register(
                     end_id.to_hex(),
-                    req.id.clone(),
+                    self.response_id(&end_id, req),
                     is_initialize,
                     request_progress_token(req),
                 )
@@ -2948,6 +3083,8 @@ mod tests {
     ) -> NostrClientTransport {
         let keys = Keys::generate();
         NostrClientTransport {
+            authorization: None,
+            server_authorization: Arc::default(),
             base: BaseTransport {
                 relay_pool: Arc::new(crate::relay::mock::MockRelayPool::new()),
                 encryption_mode,
@@ -3397,6 +3534,8 @@ mod tests {
                 false,
                 &None,
                 &self.relay_pool,
+                &Mutex::default(),
+                &None,
             )
             .await;
         }

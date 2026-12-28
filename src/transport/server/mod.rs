@@ -8,12 +8,18 @@ pub(crate) mod announcement_manager;
 pub mod correlation_store;
 pub mod middleware;
 pub mod session_store;
+mod transport_authorization;
 
 pub use correlation_store::{RouteEntry, ServerEventRouteStore};
 pub use middleware::{InboundContext, InboundMiddleware, Next};
 pub use session_store::{SessionSnapshot, SessionStore};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::RwLock;
+use transport_authorization::{carries_frame, Decision, OperationRef, TransportAuthorization};
+pub use transport_authorization::{
+    TransportAuthorizationConfig, TransportAuthorizationHandle, DEFAULT_MAX_AUTHORIZATION_BINDINGS,
+    DEFAULT_REJECTION_REPLIES_PER_KEY_PER_MINUTE, DEFAULT_REJECTION_REPLIES_PER_MINUTE,
+};
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -26,6 +32,10 @@ use lru::LruCache;
 use nostr_sdk::prelude::*;
 use tokio_util::sync::CancellationToken;
 
+use crate::core::authorization::{
+    authorization_discovery_tags, authorization_required_response, strip_auth_pubkey,
+    AuthorizationRejectionReason,
+};
 use crate::core::constants::*;
 use crate::core::error::{Error, Result};
 use crate::core::types::*;
@@ -84,7 +94,24 @@ fn open_stream_support_tags(config: &OpenStreamConfig) -> Vec<Tag> {
 fn internal_common_capability_tags(config: &NostrServerTransportConfig) -> Vec<Tag> {
     let mut tags = oversized_support_tags(config);
     tags.extend(open_stream_support_tags(&config.open_stream));
+    // CEP-75
+    if let Some(authorization) = &config.authorization {
+        tags.extend(authorization_discovery_tags(
+            authorization.mode,
+            authorization.max_lifetime_secs,
+        ));
+    }
     tags
+}
+
+/// CEP-75: build the authorization state when the feature is configured.
+fn new_authorization(config: &NostrServerTransportConfig) -> Option<Arc<TransportAuthorization>> {
+    config.authorization.clone().map(|authorization| {
+        Arc::new(TransportAuthorization::new(
+            authorization,
+            config.allowed_public_keys.clone(),
+        ))
+    })
 }
 
 /// CEP-22: build the empty per-peer reassembly store, bounded to `max_sessions`
@@ -454,6 +481,9 @@ pub struct NostrServerTransportConfig {
     /// writers, response deferral, and the keepalive sweep. Opt in with
     /// `OpenStreamConfig::enabled()` / `with_enabled(true)`.
     pub open_stream: OpenStreamConfig,
+    /// CEP-75 transport key authorization. `None` (the default) ignores
+    /// `authorization` tags; a client-supplied `authPubkey` is stripped either way.
+    pub authorization: Option<TransportAuthorizationConfig>,
 }
 
 impl Default for NostrServerTransportConfig {
@@ -476,6 +506,7 @@ impl Default for NostrServerTransportConfig {
             profile_metadata: None,
             oversized_transfer: OversizedTransferConfig::default(),
             open_stream: OpenStreamConfig::default(),
+            authorization: None,
         }
     }
 }
@@ -520,6 +551,8 @@ pub struct NostrServerTransport {
     /// reader engines, `progress_token → event_id` index). Inert when
     /// `open_stream.enabled` is `false`.
     open_stream: ServerOpenStreamState,
+    /// CEP-75 bindings; `None` when authorization is not configured.
+    authorization: Option<Arc<TransportAuthorization>>,
     /// Channel for incoming MCP messages (consumed by the MCP server).
     message_tx: Option<tokio::sync::mpsc::UnboundedSender<IncomingRequest>>,
     message_rx: Option<tokio::sync::mpsc::UnboundedReceiver<IncomingRequest>>,
@@ -628,6 +661,11 @@ impl NostrServerTransportConfig {
         self.open_stream = config;
         self
     }
+    /// Enable CEP-75 transport key authorization.
+    pub fn with_authorization(mut self, config: TransportAuthorizationConfig) -> Self {
+        self.authorization = Some(config);
+        self
+    }
 }
 
 /// An incoming MCP request with metadata for routing the response.
@@ -642,6 +680,9 @@ pub struct IncomingRequest {
     pub event_id: String,
     /// Whether the original message was encrypted.
     pub is_encrypted: bool,
+    /// CEP-75: the user identity (hex) this message acts for, when the
+    /// transport key is authorized. Also written to `params._meta.authPubkey`.
+    pub auth_pubkey: Option<String>,
     /// The inbound (client-signed) Nostr event, if this request carried one.
     ///
     /// `Some` for real client requests: the inner, signature-verified gift-wrap
@@ -676,6 +717,14 @@ pub struct IncomingRequest {
 /// as the rmcp request id (`ctx.id`), which the worker rewrites to the event id.
 #[derive(Debug, Clone)]
 pub struct ClientPubkey(pub String);
+
+/// The CEP-75 user identity (hex) the current request acts for.
+///
+/// Injected into a request's rmcp `extensions` typemap like [`ClientPubkey`],
+/// and absent when the transport key is unauthorized. Unlike
+/// `params._meta.authPubkey` it can only have been set by this transport.
+#[derive(Debug, Clone)]
+pub struct AuthPubkey(pub String);
 
 /// The inbound (client-signed) Nostr event for the current request.
 ///
@@ -765,6 +814,7 @@ impl NostrServerTransport {
             sessions: SessionStore::with_capacity(config.max_sessions),
             oversized_receiver: new_oversized_receiver_store(config.max_sessions),
             open_stream: ServerOpenStreamState::new(&config.open_stream, config.max_sessions),
+            authorization: new_authorization(&config),
             config,
             event_routes: ServerEventRouteStore::new(),
             request_wrap_kinds: Arc::new(RwLock::new(HashMap::new())),
@@ -823,6 +873,7 @@ impl NostrServerTransport {
             sessions: SessionStore::with_capacity(config.max_sessions),
             oversized_receiver: new_oversized_receiver_store(config.max_sessions),
             open_stream: ServerOpenStreamState::new(&config.open_stream, config.max_sessions),
+            authorization: new_authorization(&config),
             config,
             request_wrap_kinds: Arc::new(RwLock::new(HashMap::new())),
             payment_route_snapshots: Arc::new(Mutex::new(LruCache::new(
@@ -977,6 +1028,7 @@ impl NostrServerTransport {
             Some(PaymentInteractionPolicy::Optional)
         );
         let event_loop_token = self.cancellation_token.child_token();
+        let authorization = self.authorization.clone();
 
         let event_loop_handle = tokio::spawn(async move {
             Self::event_loop(
@@ -1001,6 +1053,7 @@ impl NostrServerTransport {
                 inbound_middlewares,
                 supports_explicit_gating,
                 tag_sources,
+                authorization,
             )
             .await;
         });
@@ -1122,7 +1175,17 @@ impl NostrServerTransport {
         self.open_stream.lock_token_index().clear();
         // CEP-8: drop any remaining payment route snapshots.
         Self::lock_payment_route_snapshots(&self.payment_route_snapshots).clear();
+        if let Some(authorization) = &self.authorization {
+            authorization.clear();
+        }
         Ok(())
+    }
+
+    /// CEP-75: a handle for inspecting and ending transport key bindings, or
+    /// `None` when authorization is not configured. Take it before moving the
+    /// transport into a worker.
+    pub fn authorization_handle(&self) -> Option<TransportAuthorizationHandle> {
+        self.authorization.clone().map(TransportAuthorizationHandle)
     }
 
     /// Whether a live response route exists for `event_id`.
@@ -2708,6 +2771,7 @@ impl NostrServerTransport {
         middlewares: Arc<[Arc<dyn InboundMiddleware>]>,
         supports_explicit_gating: bool,
         tag_sources: ResponseTagSources,
+        authorization: Option<Arc<TransportAuthorization>>,
     ) {
         let mut notifications = relay_pool.notifications();
 
@@ -2933,7 +2997,7 @@ impl NostrServerTransport {
                 }
 
                 // Parse MCP message
-                let mcp_msg = match validation::validate_and_parse(&content) {
+                let mut mcp_msg = match validation::validate_and_parse(&content) {
                     Some(msg) => msg,
                     None => {
                         tracing::warn!(
@@ -2944,6 +3008,62 @@ impl NostrServerTransport {
                         continue;
                     }
                 };
+
+                // CEP-75: never trust a client-supplied identity, configured or not.
+                strip_auth_pubkey(&mut mcp_msg);
+
+                // CEP-75: verify any authorization tag and resolve the identity
+                // before any key-based access check.
+                let mut auth_pubkey: Option<PublicKey> = None;
+                let mut transport_key: Option<PublicKey> = None;
+                if let Some(gate) = &authorization {
+                    let Ok(sender) = PublicKey::from_hex(&sender_pubkey) else {
+                        continue;
+                    };
+                    transport_key = Some(sender);
+                    let accepted = Self::accepted_operation(
+                        gate,
+                        &mcp_msg,
+                        sender,
+                        &event_routes,
+                        &open_stream,
+                        &oversized_receiver,
+                    )
+                    .await;
+                    // Selected against shutdown: the direct identity callback is app code.
+                    let decision = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        d = gate.evaluate(server_pubkey, sender, &inner_tags, &mcp_msg, accepted) => d,
+                    };
+                    match decision {
+                        Decision::Accept(identity) => auth_pubkey = identity,
+                        Decision::Reject(reason) => {
+                            Self::reject_authorization(
+                                gate,
+                                &relay_pool,
+                                encryption_mode,
+                                gift_wrap_mode,
+                                &tag_sources,
+                                &mcp_msg,
+                                sender,
+                                &event_id,
+                                is_encrypted,
+                                is_gift_wrap.then_some(outer_kind),
+                                reason,
+                            )
+                            .await;
+                            continue;
+                        }
+                        Decision::Drop => {
+                            tracing::debug!(
+                                target: LOG_TARGET,
+                                sender_pubkey = %sender_pubkey,
+                                "Dropped notification from unauthorized transport key"
+                            );
+                            continue;
+                        }
+                    }
+                }
 
                 // Authorization check
                 if !allowed_pubkeys.is_empty() {
@@ -3007,7 +3127,11 @@ impl NostrServerTransport {
                             false
                         };
 
-                    if !allowed_pubkeys.contains(&sender_pubkey)
+                    // CEP-75: allowlists judge the effective identity.
+                    let effective = auth_pubkey.map(|k| k.to_hex());
+                    let effective = effective.as_ref().unwrap_or(&sender_pubkey);
+
+                    if !allowed_pubkeys.contains(effective)
                         && !is_excluded
                         && !is_owned_stream_control
                     {
@@ -3017,6 +3141,27 @@ impl NostrServerTransport {
                             method = method,
                             "Unauthorized request"
                         );
+
+                        // CEP-75: an unbound key that fails the check can still authorize.
+                        if let (Some(gate), Some(sender), None) =
+                            (&authorization, transport_key, auth_pubkey)
+                        {
+                            Self::reject_authorization(
+                                gate,
+                                &relay_pool,
+                                encryption_mode,
+                                gift_wrap_mode,
+                                &tag_sources,
+                                &mcp_msg,
+                                sender,
+                                &event_id,
+                                is_encrypted,
+                                is_gift_wrap.then_some(outer_kind),
+                                AuthorizationRejectionReason::Missing,
+                            )
+                            .await;
+                            continue;
+                        }
 
                         // Send a JSON-RPC error back for Request messages so the
                         // client doesn't hang indefinitely (announced servers only).
@@ -3084,6 +3229,12 @@ impl NostrServerTransport {
 
                         continue;
                     }
+                }
+
+                // CEP-75: remember what this message was accepted under, for the
+                // notifications that will belong to it.
+                if let (Some(gate), Some(sender)) = (&authorization, transport_key) {
+                    Self::record_operation(gate, &mcp_msg, sender, auth_pubkey);
                 }
 
                 // Session management
@@ -3225,6 +3376,8 @@ impl NostrServerTransport {
                                 &sessions,
                                 &tag_sources,
                                 &cancel,
+                                authorization.as_deref(),
+                                auth_pubkey,
                             )
                             .await;
                             continue;
@@ -3368,8 +3521,175 @@ impl NostrServerTransport {
                     client_pmis,
                     effective_payment_interaction,
                     inbound_event,
+                    auth_pubkey,
                 );
             }
+        }
+    }
+
+    /// CEP-75: the identity recorded for the accepted, still running operation
+    /// this notification belongs to. `None` when it belongs to none, in which
+    /// case only the key's current authorization counts.
+    async fn accepted_operation(
+        gate: &TransportAuthorization,
+        message: &JsonRpcMessage,
+        sender: PublicKey,
+        event_routes: &ServerEventRouteStore,
+        open_stream: &ServerOpenStreamState,
+        oversized_receiver: &Arc<RwLock<LruCache<String, OversizedTransferReceiver>>>,
+    ) -> Option<Option<PublicKey>> {
+        let JsonRpcMessage::Notification(n) = message else {
+            return None;
+        };
+        let params = n.params.as_ref()?;
+        let client = sender.to_hex();
+        let operation = match n.method.as_str() {
+            "notifications/cancelled" if !carries_frame(n) => {
+                let id = params.get("requestId")?;
+                if !event_routes
+                    .any_route_for_client(&client, |r| r.original_request_id == *id)
+                    .await
+                {
+                    return None;
+                }
+                OperationRef::request(id)
+            }
+            "notifications/progress" => {
+                // A new fragmented request needs authorization of its own.
+                if params
+                    .get("cvm")
+                    .and_then(OversizedFrame::from_cvm_value)
+                    .is_some_and(|f| matches!(f, OversizedFrame::Start { .. }))
+                {
+                    return None;
+                }
+                let token = params
+                    .get("progressToken")
+                    .and_then(progress_token_string)?;
+                let running = open_stream.event_id_for_token(&client, &token).is_some()
+                    || oversized_receiver
+                        .read()
+                        .await
+                        .peek(&client)
+                        .is_some_and(|r| r.is_tracking(&token))
+                    || open_stream
+                        .receiver
+                        .lock()
+                        .await
+                        .peek(&client)
+                        .is_some_and(|r| r.get_session(&token).is_some())
+                    || event_routes
+                        .any_route_for_client(&client, |r| {
+                            r.progress_token.as_deref() == Some(token.as_str())
+                        })
+                        .await;
+                if !running {
+                    return None;
+                }
+                OperationRef::token(&token)
+            }
+            _ => return None,
+        };
+        gate.operation_identity(sender, operation)
+    }
+
+    /// CEP-75: record the identity a request, or the opening frame of a
+    /// transfer or stream, was accepted under.
+    fn record_operation(
+        gate: &TransportAuthorization,
+        message: &JsonRpcMessage,
+        sender: PublicKey,
+        identity: Option<PublicKey>,
+    ) {
+        let token = match message {
+            JsonRpcMessage::Request(request) => {
+                gate.record_operation(sender, OperationRef::request(&request.id), identity);
+                request
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("_meta"))
+                    .and_then(|m| m.get("progressToken"))
+            }
+            JsonRpcMessage::Notification(n) => n
+                .params
+                .as_ref()
+                .filter(|p| {
+                    p.get("cvm")
+                        .and_then(|cvm| cvm.get("frameType"))
+                        .is_some_and(|t| t == "start")
+                })
+                .and_then(|p| p.get("progressToken")),
+            _ => None,
+        };
+        if let Some(token) = token.and_then(progress_token_string) {
+            gate.record_operation(sender, OperationRef::token(&token), identity);
+        }
+    }
+
+    /// CEP-75: answer a request with `-32044`. Notifications get no reply, and
+    /// no session is created.
+    #[allow(clippy::too_many_arguments)]
+    async fn reject_authorization(
+        gate: &TransportAuthorization,
+        relay_pool: &Arc<dyn RelayPoolTrait>,
+        encryption_mode: EncryptionMode,
+        gift_wrap_mode: GiftWrapMode,
+        tag_sources: &ResponseTagSources,
+        message: &JsonRpcMessage,
+        sender: PublicKey,
+        event_id: &str,
+        is_encrypted: bool,
+        wrap_kind: Option<u16>,
+        reason: AuthorizationRejectionReason,
+    ) {
+        let JsonRpcMessage::Request(request) = message else {
+            return;
+        };
+        let Ok(event_id) = EventId::from_hex(event_id) else {
+            return;
+        };
+        // Each reply costs an encrypt and a publish for an unauthenticated event.
+        if !gate.allow_rejection_reply(sender) {
+            tracing::debug!(
+                target: LOG_TARGET,
+                sender_pubkey = %sender.to_hex(),
+                "Authorization reply budget exhausted"
+            );
+            return;
+        }
+        let response = JsonRpcMessage::ErrorResponse(authorization_required_response(
+            request.id.clone(),
+            reason,
+            Some(gate.max_lifetime_secs()),
+        ));
+        // Often the first direct message of a session, so it carries discovery.
+        let tags = BaseTransport::compose_outbound_tags(
+            &BaseTransport::create_response_tags(&sender, &event_id),
+            &tag_sources.common,
+            &[],
+        );
+        let base = BaseTransport {
+            relay_pool: Arc::clone(relay_pool),
+            encryption_mode,
+            is_connected: true,
+        };
+        if let Err(error) = base
+            .send_mcp_message(
+                &response,
+                &sender,
+                CTXVM_MESSAGES_KIND,
+                tags,
+                Some(is_encrypted),
+                Self::select_outbound_gift_wrap_kind(gift_wrap_mode, is_encrypted, wrap_kind),
+            )
+            .await
+        {
+            tracing::error!(
+                target: LOG_TARGET,
+                error = %error,
+                sender_pubkey = %sender.to_hex(),
+                "Failed to send authorization required error"
+            );
         }
     }
 
@@ -3409,6 +3729,9 @@ impl NostrServerTransport {
         sessions: &SessionStore,
         tag_sources: &ResponseTagSources,
         cancel: &CancellationToken,
+        // CEP-75: the gate, and the identity the transfer was accepted under.
+        authorization: Option<&TransportAuthorization>,
+        auth_pubkey: Option<PublicKey>,
     ) {
         // The outer progressToken keys the transfer (needed for accept + route).
         // String or number — defensive only: every known sender stringifies
@@ -3479,7 +3802,22 @@ impl NostrServerTransport {
             // start/accept/chunk consumed — nothing to dispatch yet.
             Ok(None) => {}
             // The `end` frame: reassembled request ready to dispatch.
-            Ok(Some(message)) => {
+            Ok(Some(mut message)) => {
+                // CEP-75: the payload is client-controlled like any message.
+                strip_auth_pubkey(&mut message);
+                if authorization.is_some_and(|g| g.lacks_identity(&message, auth_pubkey)) {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        sender_pubkey = %sender_pubkey,
+                        "Dropped reassembled request from unauthorized transport key"
+                    );
+                    return;
+                }
+                if let (Some(gate), Ok(sender)) =
+                    (authorization, PublicKey::from_hex(sender_pubkey))
+                {
+                    Self::record_operation(gate, &message, sender, auth_pubkey);
+                }
                 let original_id = message.id().cloned().unwrap_or(serde_json::Value::Null);
                 // CEP-41: extract the writer info from the reassembled `tools/call`
                 // before `message` is moved. The oversized reassembly path bypasses
@@ -3544,6 +3882,7 @@ impl NostrServerTransport {
                     client_pmis,
                     payment_interaction,
                     inbound_event,
+                    auth_pubkey,
                 );
             }
             // Clean up locally, let the peer's own timeout fire.
@@ -7065,6 +7404,7 @@ mod tests {
             client_pubkey: "client_pk".to_string(),
             request_event_id: "evt-refused".to_string(),
             is_encrypted: false,
+            auth_pubkey: None,
             mirrored_wrap_kind: None,
             client_pmis: None,
             payment_interaction: None,
