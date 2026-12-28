@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- Security: a request can no longer be run again by putting the same signed
+  event in a gift wrap, at any later time,
+  including after a restart. Inbound events must now be kind 25910, dated within
+  `max_event_age` (default 5 minutes) of the server's clock and not before the
+  server started, and their ids are remembered for as long as they are fresh.
+  A byte-identical plaintext redelivery is handled as before.
+  **Clients whose clock is off by more than that are no longer served.**
 - Security: CEP-22 oversized-transfer (and CEP-41 open-stream) frames are only
   recognized as `notifications/progress` and are never covered by allowlist
   capability exclusions. This closes an allowlist bypass where a key that is not
