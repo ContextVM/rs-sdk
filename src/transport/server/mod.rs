@@ -7,10 +7,12 @@
 pub(crate) mod announcement_manager;
 pub mod correlation_store;
 pub mod middleware;
+mod replay_guard;
 pub mod session_store;
 
 pub use correlation_store::{RouteEntry, ServerEventRouteStore};
 pub use middleware::{InboundContext, InboundMiddleware, Next};
+use replay_guard::ReplayGuard;
 pub use session_store::{SessionSnapshot, SessionStore};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::RwLock;
@@ -454,6 +456,10 @@ pub struct NostrServerTransportConfig {
     /// writers, response deferral, and the keepalive sweep. Opt in with
     /// `OpenStreamConfig::enabled()` / `with_enabled(true)`.
     pub open_stream: OpenStreamConfig,
+    /// How far an inbound event's `created_at` may be from the server's clock,
+    /// in either direction (default: 5 minutes). Signed event ids are
+    /// remembered for as long as they are fresh, so each is acted on once.
+    pub max_event_age: Duration,
 }
 
 impl Default for NostrServerTransportConfig {
@@ -476,6 +482,7 @@ impl Default for NostrServerTransportConfig {
             profile_metadata: None,
             oversized_transfer: OversizedTransferConfig::default(),
             open_stream: OpenStreamConfig::default(),
+            max_event_age: DEFAULT_MAX_EVENT_AGE,
         }
     }
 }
@@ -565,6 +572,11 @@ impl NostrServerTransportConfig {
     /// Set capabilities excluded from pubkey whitelisting.
     pub fn with_excluded_capabilities(mut self, caps: Vec<CapabilityExclusion>) -> Self {
         self.excluded_capabilities = caps;
+        self
+    }
+    /// Set how far an inbound event's `created_at` may be from the server's clock.
+    pub fn with_max_event_age(mut self, age: Duration) -> Self {
+        self.max_event_age = age;
         self
     }
     /// Set the maximum number of concurrent client sessions.
@@ -967,6 +979,11 @@ impl NostrServerTransport {
             pricing: self.announcement_manager.get_pricing_tags().to_vec(),
         };
         let seen_gift_wrap_ids = self.seen_gift_wrap_ids.clone();
+        let replay_guard = ReplayGuard::new(
+            self.config.max_event_age,
+            MAX_REMEMBERED_EVENTS,
+            Timestamp::now(),
+        );
         let open_stream = self.open_stream.clone();
         let inbound_middlewares: Arc<[Arc<dyn InboundMiddleware>]> =
             Arc::from(std::mem::take(&mut self.inbound_middlewares));
@@ -996,6 +1013,7 @@ impl NostrServerTransport {
                 transfer_policy,
                 common_tags_snapshot,
                 seen_gift_wrap_ids,
+                replay_guard,
                 open_stream,
                 event_loop_token,
                 inbound_middlewares,
@@ -2703,6 +2721,7 @@ impl NostrServerTransport {
         transfer_policy: TransferPolicy,
         common_tags_snapshot: announcement_manager::CommonTagsSnapshot,
         seen_gift_wrap_ids: Arc<Mutex<LruCache<EventId, ()>>>,
+        mut replay_guard: ReplayGuard,
         open_stream: ServerOpenStreamState,
         cancel: CancellationToken,
         middlewares: Arc<[Arc<dyn InboundMiddleware>]>,
@@ -2932,6 +2951,29 @@ impl NostrServerTransport {
                     continue;
                 }
 
+                // Only a fresh ContextVM message is a request. Anything else the
+                // sender once signed must not be read as one.
+                let Some((inner_id, created_at)) = inbound_event
+                    .as_ref()
+                    .filter(|e| e.kind == Kind::Custom(CTXVM_MESSAGES_KIND))
+                    .map(|e| (e.id, e.created_at))
+                else {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        sender_pubkey = %sender_pubkey,
+                        "Dropping event that is not a ContextVM message"
+                    );
+                    continue;
+                };
+                if !replay_guard.is_fresh(created_at, Timestamp::now()) {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        sender_pubkey = %sender_pubkey,
+                        "Dropping stale or future-dated event; check the client's clock"
+                    );
+                    continue;
+                }
+
                 // Parse MCP message
                 let mcp_msg = match validation::validate_and_parse(&content) {
                     Some(msg) => msg,
@@ -3084,6 +3126,20 @@ impl NostrServerTransport {
 
                         continue;
                     }
+                }
+
+                // Recorded only now, so that keys turned away above cannot
+                // fill the memory.
+                if let Err(refusal) =
+                    replay_guard.admit(inner_id, created_at, is_gift_wrap, Timestamp::now())
+                {
+                    tracing::debug!(
+                        target: LOG_TARGET,
+                        sender_pubkey = %sender_pubkey,
+                        ?refusal,
+                        "Dropping replayed event"
+                    );
+                    continue;
                 }
 
                 // Session management

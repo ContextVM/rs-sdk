@@ -90,6 +90,14 @@ pub const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 /// Default LRU cache size for deduplication
 pub const DEFAULT_LRU_SIZE: usize = 5000;
 
+/// Default for how far an inbound event's `created_at` may be from the server's
+/// clock, in either direction.
+pub const DEFAULT_MAX_EVENT_AGE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Signed event ids a server remembers to refuse repeats. When full, the oldest
+/// is forgotten and everything as old is refused.
+pub const MAX_REMEMBERED_EVENTS: usize = 100_000;
+
 /// Default timeout for network/relay operations (30 seconds)
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 

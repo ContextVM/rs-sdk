@@ -77,6 +77,10 @@ name = "native_echo_client"
 required-features = ["rmcp"]
 
 [[test]]
+name = "replay_protection"
+required-features = ["test-utils"]
+
+[[test]]
 name = "e2e_happy_path"
 required-features = ["rmcp", "test-utils"]
 

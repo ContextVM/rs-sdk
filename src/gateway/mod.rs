@@ -172,6 +172,7 @@ mod tests {
             profile_metadata: None,
             oversized_transfer: Default::default(),
             open_stream: Default::default(),
+            max_event_age: Duration::from_secs(300),
         };
 
         let config = GatewayConfig {
